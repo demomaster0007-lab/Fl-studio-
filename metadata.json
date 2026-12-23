@@ -1,0 +1,6 @@
+{
+  "name": "PulseRack",
+  "description": "Professional mobile Digital Audio Workstation with multi-track sequencing, piano roll, polyphonic synthesizer, vocal studio, real-time mixer/DSP effects, automation, MIDI, and audio export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
