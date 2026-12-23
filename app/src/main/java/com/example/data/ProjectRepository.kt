@@ -61,9 +61,11 @@ class ProjectRepository(private val context: Context) {
     )
 
     private val projectsDir = File(context.filesDir, "pulserack_projects").apply { mkdirs() }
+    private val versionsDir = File(context.filesDir, "pulserack_versions").apply { mkdirs() }
     private val recoveryFile = File(context.filesDir, "pulserack_recovery.json")
     private val synthPresetsFile = File(context.filesDir, "custom_synth_presets.json")
     private val customSamplesFile = File(context.filesDir, "custom_samples.json")
+    private val favoriteSamplesFile = File(context.filesDir, "favorite_samples.txt")
     private val audioAssetsDir = File(context.filesDir, "pulserack_audio").apply { mkdirs() }
 
     fun getAudioStorageDir(projectId: String): File =
@@ -73,6 +75,37 @@ class ProjectRepository(private val context: Context) {
         val updated = project.copy(updatedAtMillis = System.currentTimeMillis())
         val file = File(projectsDir, "${updated.id}.json")
         file.writeText(projectAdapter.toJson(updated))
+    }
+
+    suspend fun saveProjectVersion(project: DawProject, label: String): com.example.model.ProjectVersionSnapshot = withContext(Dispatchers.IO) {
+        val snapId = UUID.randomUUID().toString()
+        val dir = File(versionsDir, project.id).apply { mkdirs() }
+        val now = System.currentTimeMillis()
+        val file = File(dir, "${now}_${snapId}.json")
+        file.writeText(projectAdapter.toJson(project.copy(updatedAtMillis = now)))
+        com.example.model.ProjectVersionSnapshot(id = "${now}_${snapId}", label = label, savedAtMillis = now)
+    }
+
+    suspend fun listProjectVersions(projectId: String): List<com.example.model.ProjectVersionSnapshot> = withContext(Dispatchers.IO) {
+        val dir = File(versionsDir, projectId)
+        if (!dir.exists()) return@withContext emptyList()
+        dir.listFiles { f -> f.extension == "json" }
+            ?.mapNotNull { f ->
+                val ts = f.nameWithoutExtension.substringBefore("_").toLongOrNull() ?: f.lastModified()
+                com.example.model.ProjectVersionSnapshot(
+                    id = f.nameWithoutExtension,
+                    label = "Backup ${java.text.SimpleDateFormat("MMM d HH:mm:ss", java.util.Locale.US).format(java.util.Date(ts))}",
+                    savedAtMillis = ts
+                )
+            }
+            ?.sortedByDescending { it.savedAtMillis }
+            ?: emptyList()
+    }
+
+    suspend fun restoreProjectVersion(projectId: String, versionId: String): DawProject? = withContext(Dispatchers.IO) {
+        val file = File(File(versionsDir, projectId), "$versionId.json")
+        if (!file.exists()) return@withContext null
+        runCatching { projectAdapter.fromJson(file.readText()) }.getOrNull()
     }
 
     suspend fun saveRecoverySnapshot(project: DawProject) = withContext(Dispatchers.IO) {
@@ -111,6 +144,7 @@ class ProjectRepository(private val context: Context) {
     suspend fun deleteProject(id: String) = withContext(Dispatchers.IO) {
         File(projectsDir, "$id.json").delete()
         File(audioAssetsDir, id).deleteRecursively()
+        File(versionsDir, id).deleteRecursively()
     }
 
     suspend fun duplicateProject(id: String): DawProject? = withContext(Dispatchers.IO) {
@@ -180,6 +214,7 @@ class ProjectRepository(private val context: Context) {
     fun getBuiltInSynthPresets(): List<SynthConfig> = listOf(
         SynthConfig(
             presetName = "Init Studio Lead",
+            engineMode = com.example.model.SynthEngineMode.SUBTRACTIVE,
             osc1Waveform = SynthWaveform.SAW,
             osc2Waveform = SynthWaveform.SQUARE,
             osc2Mix = 0.35f,
@@ -189,7 +224,50 @@ class ProjectRepository(private val context: Context) {
             resonance = 0.25f
         ),
         SynthConfig(
+            presetName = "3xOsc Classic Sub",
+            engineMode = com.example.model.SynthEngineMode.THREE_X_OSC,
+            osc1Waveform = SynthWaveform.SAW,
+            osc2Waveform = SynthWaveform.SQUARE,
+            osc2Mix = 0.5f,
+            osc3Waveform = SynthWaveform.SINE,
+            osc3Mix = 0.65f,
+            osc3Semitones = -12,
+            cutoffHz = 1800f,
+            resonance = 0.3f
+        ),
+        SynthConfig(
+            presetName = "Sytrus FM Bell",
+            engineMode = com.example.model.SynthEngineMode.FM_SYNTH,
+            fmRatio = 3.5f,
+            fmIndex = 3.2f,
+            attackSec = 0.004f,
+            decaySec = 0.9f,
+            sustainLevel = 0.25f,
+            releaseSec = 0.65f,
+            cutoffHz = 9500f
+        ),
+        SynthConfig(
+            presetName = "Serum Morph Wavetable",
+            engineMode = com.example.model.SynthEngineMode.WAVETABLE,
+            wavetablePos = 0.55f,
+            lfoRateHz = 1.6f,
+            lfoDepth = 0.45f,
+            lfoTarget = LfoTarget.WAVETABLE_POS,
+            cutoffHz = 5400f,
+            resonance = 0.32f
+        ),
+        SynthConfig(
+            presetName = "Harmor Additive Keys",
+            engineMode = com.example.model.SynthEngineMode.ADDITIVE,
+            additiveTilt = 0.68f,
+            attackSec = 0.01f,
+            decaySec = 0.55f,
+            sustainLevel = 0.6f,
+            cutoffHz = 7200f
+        ),
+        SynthConfig(
             presetName = "SuperSaw Anthem",
+            engineMode = com.example.model.SynthEngineMode.SUBTRACTIVE,
             osc1Waveform = SynthWaveform.SUPERSAW,
             osc2Waveform = SynthWaveform.SAW,
             osc2Mix = 0.55f,
@@ -204,7 +282,8 @@ class ProjectRepository(private val context: Context) {
             resonance = 0.2f
         ),
         SynthConfig(
-            presetName = "808 Reese Bass",
+            presetName = "808 Reese Glide Bass",
+            engineMode = com.example.model.SynthEngineMode.SUBTRACTIVE,
             osc1Waveform = SynthWaveform.SAW,
             osc2Waveform = SynthWaveform.SQUARE,
             osc2Mix = 0.5f,
@@ -213,10 +292,13 @@ class ProjectRepository(private val context: Context) {
             detuneCents = 22f,
             cutoffHz = 620f,
             resonance = 0.45f,
-            filterEnvAmount = 0.25f
+            filterEnvAmount = 0.25f,
+            portamentoEnabled = true,
+            glideSec = 0.08f
         ),
         SynthConfig(
             presetName = "Lush Nebula Pad",
+            engineMode = com.example.model.SynthEngineMode.SUBTRACTIVE,
             osc1Waveform = SynthWaveform.TRIANGLE,
             osc2Waveform = SynthWaveform.SUPERSAW,
             osc2Mix = 0.6f,
@@ -234,34 +316,13 @@ class ProjectRepository(private val context: Context) {
             layerMix = 0.4f
         ),
         SynthConfig(
-            presetName = "Cyber Pluck",
-            osc1Waveform = SynthWaveform.SQUARE,
-            osc2Waveform = SynthWaveform.TRIANGLE,
-            osc2Mix = 0.4f,
-            unisonVoices = 2,
-            detuneCents = 8f,
-            attackSec = 0.004f,
-            decaySec = 0.24f,
-            sustainLevel = 0.1f,
-            releaseSec = 0.18f,
-            cutoffHz = 950f,
-            resonance = 0.38f,
-            filterEnvAmount = 0.72f
-        ),
-        SynthConfig(
-            presetName = "Acid 303 Squelch",
-            osc1Waveform = SynthWaveform.SAW,
-            osc2Waveform = SynthWaveform.SAW,
-            osc2Mix = 0f,
-            unisonVoices = 1,
-            attackSec = 0.005f,
-            decaySec = 0.28f,
-            sustainLevel = 0.18f,
-            releaseSec = 0.1f,
-            filterType = SynthFilterType.LOWPASS,
-            cutoffHz = 420f,
-            resonance = 0.78f,
-            filterEnvAmount = 0.85f
+            presetName = "Granular Cloud Texture",
+            engineMode = com.example.model.SynthEngineMode.GRANULAR,
+            grainSizeMs = 65f,
+            grainScatter = 0.45f,
+            attackSec = 0.25f,
+            releaseSec = 0.85f,
+            cutoffHz = 4800f
         )
     )
 
@@ -275,23 +336,40 @@ class ProjectRepository(private val context: Context) {
         synthPresetsFile.writeText(synthPresetsAdapter.toJson(listOf(config) + current))
     }
 
-    fun getBuiltInSampleLibrary(): List<SampleLibraryItem> = listOf(
-        SampleLibraryItem("s_808_boom", "808 Sub Boom C", "808 & Bass", builtInKey = "808_boom"),
-        SampleLibraryItem("s_808_punch", "808 Spinz Punch", "808 & Bass", builtInKey = "808_punch"),
-        SampleLibraryItem("s_kick_tight", "Tight Studio Kick", "Kicks", builtInKey = "kick_tight"),
-        SampleLibraryItem("s_kick_club", "Club 909 Kick", "Kicks", builtInKey = "kick_club"),
-        SampleLibraryItem("s_snare_crisp", "Crisp Trap Snare", "Snares", builtInKey = "snare_crisp"),
-        SampleLibraryItem("s_clap_wide", "Wide Studio Clap", "Snares", builtInKey = "clap_wide"),
-        SampleLibraryItem("s_hat_closed", "Metallic Closed Hat", "Hi-Hats", builtInKey = "hat_closed"),
-        SampleLibraryItem("s_perc_clave", "Wood Perc / Clave", "Percussion", builtInKey = "perc_clave"),
-        SampleLibraryItem("s_piano_c4", "Grand Piano C4 Sample", "Piano", builtInKey = "piano_c4"),
-        SampleLibraryItem("s_loop_house", "124 BPM House Groove", "Audio Loops", bpm = 124f, builtInKey = "loop_house"),
-        SampleLibraryItem("s_loop_trap", "140 BPM Trap Hats Loop", "Audio Loops", bpm = 140f, builtInKey = "loop_trap")
-    )
+    fun loadFavoriteSampleIds(): Set<String> {
+        if (!favoriteSamplesFile.exists()) return emptySet()
+        return runCatching { favoriteSamplesFile.readLines().filter { it.isNotBlank() }.toSet() }.getOrElse { emptySet() }
+    }
+
+    fun toggleFavoriteSampleId(id: String): Set<String> {
+        val set = loadFavoriteSampleIds().toMutableSet()
+        if (!set.add(id)) set.remove(id)
+        favoriteSamplesFile.writeText(set.joinToString("\n"))
+        return set
+    }
+
+    fun getBuiltInSampleLibrary(): List<SampleLibraryItem> {
+        val favs = loadFavoriteSampleIds()
+        return listOf(
+            SampleLibraryItem("s_808_boom", "808 Sub Boom C", "808 & Bass", builtInKey = "808_boom", tags = listOf("sub", "trap", "bass"), isFavorite = "s_808_boom" in favs),
+            SampleLibraryItem("s_808_punch", "808 Spinz Punch", "808 & Bass", builtInKey = "808_punch", tags = listOf("808", "punch", "hiphop"), isFavorite = "s_808_punch" in favs),
+            SampleLibraryItem("s_kick_tight", "Tight Studio Kick", "Kicks", builtInKey = "kick_tight", tags = listOf("kick", "drum", "punch"), isFavorite = "s_kick_tight" in favs),
+            SampleLibraryItem("s_kick_club", "Club 909 Kick", "Kicks", builtInKey = "kick_club", tags = listOf("909", "house", "edm"), isFavorite = "s_kick_club" in favs),
+            SampleLibraryItem("s_snare_crisp", "Crisp Trap Snare", "Snares", builtInKey = "snare_crisp", tags = listOf("snare", "trap"), isFavorite = "s_snare_crisp" in favs),
+            SampleLibraryItem("s_clap_wide", "Wide Studio Clap", "Snares", builtInKey = "clap_wide", tags = listOf("clap", "club"), isFavorite = "s_clap_wide" in favs),
+            SampleLibraryItem("s_hat_closed", "Metallic Closed Hat", "Hi-Hats", builtInKey = "hat_closed", tags = listOf("hat", "hihat"), isFavorite = "s_hat_closed" in favs),
+            SampleLibraryItem("s_perc_clave", "Wood Perc / Clave", "Percussion", builtInKey = "perc_clave", tags = listOf("perc", "wood"), isFavorite = "s_perc_clave" in favs),
+            SampleLibraryItem("s_piano_c4", "Grand Piano C4 Sample", "Piano", builtInKey = "piano_c4", tags = listOf("piano", "keys", "c4"), isFavorite = "s_piano_c4" in favs),
+            SampleLibraryItem("s_loop_house", "124 BPM House Groove", "Audio Loops", bpm = 124f, builtInKey = "loop_house", tags = listOf("loop", "house", "124"), isFavorite = "s_loop_house" in favs),
+            SampleLibraryItem("s_loop_trap", "140 BPM Trap Hats Loop", "Audio Loops", bpm = 140f, builtInKey = "loop_trap", tags = listOf("loop", "trap", "140"), isFavorite = "s_loop_trap" in favs)
+        )
+    }
 
     fun loadCustomSamples(): List<SampleLibraryItem> {
         if (!customSamplesFile.exists()) return emptyList()
-        return runCatching { sampleListAdapter.fromJson(customSamplesFile.readText()) }.getOrNull() ?: emptyList()
+        val favs = loadFavoriteSampleIds()
+        return (runCatching { sampleListAdapter.fromJson(customSamplesFile.readText()) }.getOrNull() ?: emptyList())
+            .map { it.copy(isFavorite = it.id in favs) }
     }
 
     fun saveCustomSample(item: SampleLibraryItem) {

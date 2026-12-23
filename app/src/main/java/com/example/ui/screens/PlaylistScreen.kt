@@ -19,13 +19,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.ContentCopy
@@ -51,7 +51,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -83,6 +82,7 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TrackPalette
 import com.example.viewmodel.DawUiState
 import com.example.viewmodel.DawViewModel
+import com.example.viewmodel.StudioWorkspace
 import kotlin.math.floor
 import kotlin.math.max
 
@@ -99,20 +99,24 @@ fun PlaylistScreen(
 
     var addTrackMenu by remember { mutableStateOf(false) }
     var addAutoMenu by remember { mutableStateOf(false) }
+    var arrMenu by remember { mutableStateOf(false) }
     var markerDialogOpen by remember { mutableStateOf(false) }
     var markerName by remember { mutableStateOf("Section") }
     var renameTrackTarget by remember { mutableStateOf<StudioTrack?>(null) }
     var renameText by remember { mutableStateOf("") }
-    var selectedAudioClip by remember { mutableStateOf<Pair<String, String>?>(null) } // trackId, clipId
+    var selectedAudioClip by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var selectedPatternClip by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var launcherMode by remember { mutableStateOf(false) }
 
-    val audioImportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri -> if (uri != null) viewModel.importAudioFileToTrack(uri) }
+    val audioImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.importAudioFileToTrack(uri)
+    }
 
     val totalBeats = 32f
     val beatWidthDp = (44f * state.timelineZoom).dp
     val beatWidthPx = with(density) { beatWidthDp.toPx() }
     val timelineWidthDp = beatWidthDp * totalBeats
+    val activeArrName = project.arrangements.find { it.id == project.activeArrangementId }?.name ?: "Main Arrangement"
 
     Column(
         modifier = modifier
@@ -141,10 +145,30 @@ fun PlaylistScreen(
             )
 
             Box {
+                StudioChipButton(activeArrName, true, { arrMenu = true }, activeColor = StudioCyan, testTag = "playlist_arr_menu")
+                DropdownMenu(expanded = arrMenu, onDismissRequest = { arrMenu = false }) {
+                    project.arrangements.forEach { arr ->
+                        DropdownMenuItem(text = { Text(arr.name) }, onClick = {
+                            viewModel.selectArrangement(arr.id); arrMenu = false
+                        })
+                    }
+                    DropdownMenuItem(text = { Text("+ New Arrangement") }, onClick = {
+                        viewModel.createNewArrangement(); arrMenu = false
+                    })
+                }
+            }
+
+            Box {
                 StudioChipButton("+ Track", true, { addTrackMenu = true }, activeColor = StudioAmber, testTag = "playlist_add_track")
                 DropdownMenu(expanded = addTrackMenu, onDismissRequest = { addTrackMenu = false }) {
-                    DropdownMenuItem(text = { Text("Instrument Track (Piano/Synth)") }, onClick = {
+                    DropdownMenuItem(text = { Text("Instrument Track") }, onClick = {
                         viewModel.addTrack(TrackType.INSTRUMENT, InstrumentType.SYNTHESIZER); addTrackMenu = false
+                    })
+                    DropdownMenuItem(text = { Text("Sampler Track") }, onClick = {
+                        viewModel.addTrack(TrackType.SAMPLER); addTrackMenu = false
+                    })
+                    DropdownMenuItem(text = { Text("Layer Track") }, onClick = {
+                        viewModel.addTrack(TrackType.LAYER); addTrackMenu = false
                     })
                     DropdownMenuItem(text = { Text("Drum Rack Track") }, onClick = {
                         viewModel.addTrack(TrackType.DRUMS, InstrumentType.DRUMS); addTrackMenu = false
@@ -178,9 +202,20 @@ fun PlaylistScreen(
 
             StudioChipButton("Zoom -", false, { viewModel.setTimelineZoom(state.timelineZoom - 0.25f) })
             StudioChipButton("Zoom +", false, { viewModel.setTimelineZoom(state.timelineZoom + 0.25f) })
+            StudioChipButton(
+                label = if (launcherMode) "Timeline" else "Clip Launcher",
+                selected = launcherMode,
+                onClick = { launcherMode = !launcherMode },
+                activeColor = StudioAmber,
+                testTag = "playlist_launcher_toggle"
+            )
         }
 
         Spacer(Modifier.height(6.dp))
+
+        if (launcherMode) {
+            ClipLauncherMatrix(state = state, viewModel = viewModel, modifier = Modifier.weight(1f))
+        } else {
 
         // Markers + Beat Ruler
         Row(
@@ -200,9 +235,7 @@ fun PlaylistScreen(
                     .fillMaxHeight()
                     .horizontalScroll(hScroll)
                     .pointerInput(Unit) {
-                        detectTapGestures { off ->
-                            viewModel.seekToBeat((off.x / beatWidthPx).coerceAtLeast(0f))
-                        }
+                        detectTapGestures { off -> viewModel.seekToBeat((off.x / beatWidthPx).coerceAtLeast(0f)) }
                     }
             ) {
                 Canvas(modifier = Modifier.width(timelineWidthDp).fillMaxHeight()) {
@@ -256,7 +289,6 @@ fun PlaylistScreen(
                         .background(if (selected) StudioCardElevated else StudioCard)
                         .border(0.5.dp, StudioBorder)
                 ) {
-                    // Track Header
                     Column(
                         modifier = Modifier
                             .width(148.dp)
@@ -284,7 +316,6 @@ fun PlaylistScreen(
                         }
                     }
 
-                    // Timeline Lane
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -292,7 +323,7 @@ fun PlaylistScreen(
                             .horizontalScroll(hScroll)
                             .pointerInput(track.id, project.activePatternId, state.snapGrid) {
                                 detectTapGestures { off ->
-                                    val beat = floor((off.x / beatWidthPx) / 1f).coerceAtLeast(0f)
+                                    val beat = floor(off.x / beatWidthPx).coerceAtLeast(0f)
                                     val activePat = project.patterns.find { it.id == project.activePatternId }
                                     if (activePat != null && track.type != TrackType.AUDIO) {
                                         viewModel.addPlaylistClip(track.id, activePat.id, beat, activePat.lengthBeats)
@@ -315,28 +346,30 @@ fun PlaylistScreen(
                                 drawLine(StudioEmerald, Offset(px, 0f), Offset(px, size.height), 2.dp.toPx())
                             }
 
-                            // Pattern Clips
                             track.playlistClips.forEach { clip ->
                                 val patName = project.patterns.find { it.id == clip.patternId }?.name ?: "Pattern"
+                                val isPatSel = selectedPatternClip?.second == clip.id
                                 Box(
                                     modifier = Modifier
                                         .offset(x = beatWidthDp * clip.startBeat, y = 6.dp)
-                                        .width(beatWidthDp * clip.durationBeats)
+                                        .width((beatWidthDp * clip.durationBeats).coerceAtLeast(36.dp))
                                         .height(64.dp)
                                         .clip(RoundedCornerShape(6.dp))
                                         .background(accent.copy(alpha = 0.28f))
-                                        .border(1.5.dp, accent, RoundedCornerShape(6.dp))
-                                        .clickable { viewModel.removePlaylistClip(track.id, clip.id) }
+                                        .border(if (isPatSel) 2.dp else 1.dp, if (isPatSel) StudioCyan else accent, RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            selectedPatternClip = track.id to clip.id
+                                            selectedAudioClip = null
+                                        }
                                         .padding(6.dp)
                                 ) {
                                     Column {
                                         Text(patName, style = MaterialTheme.typography.labelMedium, color = TextPrimary, maxLines = 1)
-                                        Text("Tap to remove • ${clip.durationBeats.toInt()}b", style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp), color = TextMuted)
+                                        Text("${clip.durationBeats.toInt()}b @ ${clip.startBeat.toInt()}b", style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp), color = TextMuted)
                                     }
                                 }
                             }
 
-                            // Audio Clips with Real Waveform Display
                             track.audioClips.forEach { aClip ->
                                 val isClipSel = selectedAudioClip?.second == aClip.id
                                 Box(
@@ -347,16 +380,14 @@ fun PlaylistScreen(
                                         .clip(RoundedCornerShape(6.dp))
                                         .background(StudioCyan.copy(alpha = 0.22f))
                                         .border(if (isClipSel) 2.dp else 1.dp, if (isClipSel) StudioAmber else StudioCyan, RoundedCornerShape(6.dp))
-                                        .clickable { selectedAudioClip = track.id to aClip.id }
+                                        .clickable {
+                                            selectedAudioClip = track.id to aClip.id
+                                            selectedPatternClip = null
+                                        }
                                         .padding(4.dp)
                                 ) {
                                     AudioWaveformBox(aClip, Modifier.fillMaxSize())
-                                    Text(
-                                        text = "${aClip.name} (${aClip.pitchSemitones.toInt()}st)",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
-                                        color = TextPrimary,
-                                        maxLines = 1
-                                    )
+                                    Text("${aClip.name} (${aClip.pitchSemitones.toInt()}st)", style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp), color = TextPrimary, maxLines = 1)
                                 }
                             }
                         }
@@ -364,7 +395,6 @@ fun PlaylistScreen(
                 }
             }
 
-            // Automation Lanes
             items(project.automationLanes, key = { it.id }) { lane ->
                 val targetName = project.tracks.find { it.id == lane.targetTrackId }?.name ?: "Track"
                 Row(
@@ -374,13 +404,11 @@ fun PlaylistScreen(
                         .background(StudioObsidian)
                         .border(0.5.dp, StudioViolet.copy(alpha = 0.5f))
                 ) {
-                    Column(
-                        modifier = Modifier.width(148.dp).fillMaxHeight().padding(6.dp),
-                        verticalArrangement = Arrangement.SpaceBetween
-                    ) {
+                    Column(modifier = Modifier.width(148.dp).fillMaxHeight().padding(6.dp), verticalArrangement = Arrangement.SpaceBetween) {
                         Text("$targetName: ${lane.target.label}", style = MaterialTheme.typography.labelSmall, color = StudioViolet, maxLines = 1)
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             StudioChipButton(if (lane.enabled) "ON" else "OFF", lane.enabled, { viewModel.toggleAutomationLane(lane.id) }, activeColor = StudioViolet)
+                            StudioChipButton("LFO", false, { viewModel.generateAutomationLfo(lane.id) }, activeColor = StudioCyan, testTag = "auto_lfo_${lane.id}")
                             IconButton(onClick = { viewModel.deleteAutomationLane(lane.id) }) {
                                 Icon(Icons.Default.Delete, contentDescription = "Delete Automation", tint = StudioCrimson)
                             }
@@ -393,9 +421,7 @@ fun PlaylistScreen(
                             .horizontalScroll(hScroll)
                             .pointerInput(lane.id) {
                                 detectTapGestures { off ->
-                                    val beat = (off.x / beatWidthPx).coerceAtLeast(0f)
-                                    val valNorm = (1f - off.y / size.height).coerceIn(0f, 1f)
-                                    viewModel.upsertAutomationPoint(lane.id, beat, valNorm)
+                                    viewModel.upsertAutomationPoint(lane.id, (off.x / beatWidthPx).coerceAtLeast(0f), (1f - off.y / size.height).coerceIn(0f, 1f))
                                 }
                             }
                     ) {
@@ -404,26 +430,52 @@ fun PlaylistScreen(
                             if (pts.size >= 2) {
                                 val path = Path()
                                 pts.forEachIndexed { idx, p ->
-                                    val x = p.beat * beatWidthPx
-                                    val y = (1f - p.value) * size.height
+                                    val x = p.beat * beatWidthPx; val y = (1f - p.value) * size.height
                                     if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
                                 }
                                 drawPath(path, StudioViolet, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round))
                             }
                             pts.forEach { p ->
-                                val x = p.beat * beatWidthPx
-                                val y = (1f - p.value) * size.height
-                                drawCircle(StudioAmber, 5.dp.toPx(), Offset(x, y))
+                                drawCircle(StudioAmber, 5.dp.toPx(), Offset(p.beat * beatWidthPx, (1f - p.value) * size.height))
                             }
                         }
                     }
                 }
             }
         }
+        } // end else timeline mode
 
-        // Audio Clip Inspector / Editor Bar when an audio clip is selected
-        val selPair = selectedAudioClip
-        val activeClip = selPair?.let { (tId, cId) ->
+        // Pattern Clip Inspector Bar
+        selectedPatternClip?.let { (tId, cId) ->
+            val clip = project.tracks.find { it.id == tId }?.playlistClips?.find { it.id == cId }
+            if (clip != null) {
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(StudioPanel)
+                        .border(1.dp, StudioAmber, RoundedCornerShape(8.dp))
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("PATTERN CLIP (${clip.durationBeats.toInt()}b)", style = MaterialTheme.typography.labelMedium, color = StudioAmber)
+                    StudioChipButton("Move -1b", false, { viewModel.movePlaylistClip(tId, cId, -1f) })
+                    StudioChipButton("Move +1b", false, { viewModel.movePlaylistClip(tId, cId, 1f) })
+                    StudioChipButton("Len -1b", false, { viewModel.resizePlaylistClip(tId, cId, -1f) }, activeColor = StudioCyan)
+                    StudioChipButton("Len +1b", false, { viewModel.resizePlaylistClip(tId, cId, 1f) }, activeColor = StudioCyan)
+                    StudioChipButton("Split", false, { viewModel.splitPlaylistClip(tId, cId) }, activeColor = StudioEmerald)
+                    IconButton(onClick = { viewModel.removePlaylistClip(tId, cId); selectedPatternClip = null }) {
+                        Icon(Icons.Default.Delete, contentDescription = "Delete Pattern Clip", tint = StudioCrimson)
+                    }
+                }
+            }
+        }
+
+        // Audio Clip Inspector Bar + Open in Edison
+        val activeClip = selectedAudioClip?.let { (tId, cId) ->
             project.tracks.find { it.id == tId }?.audioClips?.find { it.id == cId }?.let { tId to it }
         }
         if (activeClip != null) {
@@ -441,6 +493,11 @@ fun PlaylistScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text("CLIP: ${clip.name}", style = MaterialTheme.typography.labelMedium, color = StudioCyan)
+                StudioChipButton("Open in Edison", true, { viewModel.openClipInAudioEditor(tId, clip.id) }, activeColor = StudioAmber, testTag = "playlist_open_edison")
+                StudioChipButton("AI Stems", false, {
+                    viewModel.separateStemsFromClip(clip)
+                    viewModel.setWorkspace(StudioWorkspace.AI_STUDIO)
+                }, activeColor = StudioViolet, testTag = "playlist_ai_stems")
                 IconButton(onClick = { viewModel.splitAudioClipAtPlayhead(tId, clip.id) }) {
                     Icon(Icons.Default.ContentCut, contentDescription = "Split Clip", tint = StudioAmber)
                 }
@@ -450,24 +507,11 @@ fun PlaylistScreen(
                 IconButton(onClick = { viewModel.mergeTrackAudioClips(tId) }) {
                     Icon(Icons.Default.MergeType, contentDescription = "Merge Track Clips", tint = StudioEmerald)
                 }
-                StudioChipButton("Loop", clip.loopEnabled, {
-                    viewModel.updateAudioClip(tId, clip.id) { it.copy(loopEnabled = !it.loopEnabled) }
-                }, activeColor = StudioEmerald)
-                RotaryKnob("GAIN", (clip.gain / 2f).coerceIn(0f, 1f), "${(clip.gain * 100).toInt()}%", { v ->
-                    viewModel.updateAudioClip(tId, clip.id) { it.copy(gain = v * 2f) }
-                }, size = 40.dp)
-                RotaryKnob("PITCH", (clip.pitchSemitones + 12f) / 24f, "${clip.pitchSemitones.toInt()}st", { v ->
-                    viewModel.updateAudioClip(tId, clip.id) { it.copy(pitchSemitones = (v - 0.5f) * 24f) }
-                }, accentColor = StudioCyan, bipolar = true, size = 40.dp)
-                RotaryKnob("STRETCH", (clip.timeStretchRatio - 0.5f) / 1.5f, String.format("%.2fx", clip.timeStretchRatio), { v ->
-                    viewModel.updateAudioClip(tId, clip.id) { it.copy(timeStretchRatio = 0.5f + v * 1.5f) }
-                }, accentColor = StudioViolet, size = 40.dp)
-                RotaryKnob("FADE IN", (clip.fadeInBeats / 2f).coerceIn(0f, 1f), String.format("%.1fb", clip.fadeInBeats), { v ->
-                    viewModel.updateAudioClip(tId, clip.id) { it.copy(fadeInBeats = v * 2f) }
-                }, size = 40.dp)
-                RotaryKnob("FADE OUT", (clip.fadeOutBeats / 2f).coerceIn(0f, 1f), String.format("%.1fb", clip.fadeOutBeats), { v ->
-                    viewModel.updateAudioClip(tId, clip.id) { it.copy(fadeOutBeats = v * 2f) }
-                }, size = 40.dp)
+                StudioChipButton("Loop", clip.loopEnabled, { viewModel.updateAudioClip(tId, clip.id) { it.copy(loopEnabled = !it.loopEnabled) } }, activeColor = StudioEmerald)
+                RotaryKnob("GAIN", (clip.gain / 2f).coerceIn(0f, 1f), "${(clip.gain * 100).toInt()}%", { v -> viewModel.updateAudioClip(tId, clip.id) { it.copy(gain = v * 2f) } }, size = 40.dp)
+                RotaryKnob("PITCH", (clip.pitchSemitones + 12f) / 24f, "${clip.pitchSemitones.toInt()}st", { v -> viewModel.updateAudioClip(tId, clip.id) { it.copy(pitchSemitones = (v - 0.5f) * 24f) } }, accentColor = StudioCyan, bipolar = true, size = 40.dp)
+                RotaryKnob("STRETCH", (clip.timeStretchRatio - 0.5f) / 1.5f, String.format("%.2fx", clip.timeStretchRatio), { v -> viewModel.updateAudioClip(tId, clip.id) { it.copy(timeStretchRatio = 0.5f + v * 1.5f) } }, accentColor = StudioViolet, size = 40.dp)
+                RotaryKnob("XFADE", (clip.crossfadeBeats / 2f).coerceIn(0f, 1f), String.format("%.1fb", clip.crossfadeBeats), { v -> viewModel.updateAudioClip(tId, clip.id) { it.copy(crossfadeBeats = v * 2f) } }, accentColor = StudioEmerald, size = 40.dp)
                 IconButton(onClick = { viewModel.deleteAudioClip(tId, clip.id); selectedAudioClip = null }) {
                     Icon(Icons.Default.Delete, contentDescription = "Delete Clip", tint = StudioCrimson)
                 }
@@ -480,14 +524,9 @@ fun PlaylistScreen(
             onDismissRequest = { markerDialogOpen = false },
             containerColor = StudioPanel,
             title = { Text("Add Song Section Marker", color = TextPrimary) },
-            text = {
-                OutlinedTextField(value = markerName, onValueChange = { markerName = it }, label = { Text("Section Name (Intro, Chorus, Drop)") })
-            },
+            text = { OutlinedTextField(value = markerName, onValueChange = { markerName = it }, label = { Text("Section Name") }) },
             confirmButton = {
-                StudioChipButton("Add", true, {
-                    viewModel.addMarker(markerName.ifBlank { "Marker" }, playheadBeat)
-                    markerDialogOpen = false
-                })
+                StudioChipButton("Add", true, { viewModel.addMarker(markerName.ifBlank { "Marker" }, playheadBeat); markerDialogOpen = false })
             },
             dismissButton = { StudioChipButton("Cancel", false, { markerDialogOpen = false }) }
         )
@@ -504,31 +543,73 @@ fun PlaylistScreen(
                     OutlinedTextField(value = renameText, onValueChange = { renameText = it }, label = { Text("Track Name") })
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         TrackPalette.forEachIndexed { idx, col ->
-                            Box(
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .width(28.dp)
-                                    .height(28.dp)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(col)
-                                    .clickable { viewModel.renameTrack(t.id, renameText, colorIndex = idx) }
-                            )
+                            Box(modifier = Modifier.minimumInteractiveComponentSize().size(28.dp).clip(RoundedCornerShape(6.dp)).background(col).clickable { viewModel.renameTrack(t.id, renameText, colorIndex = idx) })
                         }
                     }
                     if (project.tracks.size > 1) {
-                        StudioChipButton("Delete Track", false, {
-                            viewModel.deleteTrack(t.id); renameTrackTarget = null
-                        }, activeColor = StudioCrimson)
+                        StudioChipButton("Delete Track", false, { viewModel.deleteTrack(t.id); renameTrackTarget = null }, activeColor = StudioCrimson)
                     }
                 }
             },
-            confirmButton = {
-                StudioChipButton("Apply", true, {
-                    viewModel.renameTrack(t.id, renameText)
-                    renameTrackTarget = null
-                })
-            }
+            confirmButton = { StudioChipButton("Apply", true, { viewModel.renameTrack(t.id, renameText); renameTrackTarget = null }) }
         )
+    }
+}
+
+@Composable
+private fun ClipLauncherMatrix(
+    state: DawUiState,
+    viewModel: DawViewModel,
+    modifier: Modifier = Modifier
+) {
+    val proj = state.project
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(StudioPanel)
+            .border(1.dp, StudioBorder, RoundedCornerShape(8.dp))
+            .padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text("LIVE CLIP LAUNCHER & SCENE MATRIX", style = MaterialTheme.typography.titleSmall, color = StudioAmber)
+        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(proj.patterns.indices.toList()) { patIdx ->
+                val pat = proj.patterns[patIdx]
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(StudioCard)
+                        .border(1.dp, StudioBorder, RoundedCornerShape(6.dp))
+                        .padding(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    StudioChipButton(
+                        label = "Scene ${patIdx + 1}: ${pat.name}",
+                        selected = proj.activePatternId == pat.id,
+                        onClick = { viewModel.triggerLiveScene(patIdx) },
+                        activeColor = StudioEmerald,
+                        testTag = "launcher_scene_$patIdx"
+                    )
+                    Row(
+                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        proj.tracks.forEach { tr ->
+                            val isActive = state.clipLauncherActivePatternByTrack[tr.id] == pat.id
+                            StudioChipButton(
+                                label = "▶ ${tr.name}",
+                                selected = isActive,
+                                onClick = { viewModel.triggerLiveTrackPattern(tr.id, pat.id) },
+                                activeColor = TrackPalette[tr.colorIndex % TrackPalette.size]
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -542,12 +623,7 @@ private fun AudioWaveformBox(clip: AudioClip, modifier: Modifier = Modifier) {
         peaks.forEachIndexed { idx, pk ->
             val h = (pk * size.height * 0.8f).coerceAtLeast(2f)
             val x = idx * stepX
-            drawLine(
-                color = StudioCyan.copy(alpha = 0.85f),
-                start = Offset(x, midY - h / 2f),
-                end = Offset(x, midY + h / 2f),
-                strokeWidth = max(1.5f, stepX * 0.7f)
-            )
+            drawLine(StudioCyan.copy(alpha = 0.85f), Offset(x, midY - h / 2f), Offset(x, midY + h / 2f), max(1.5f, stepX * 0.7f))
         }
     }
 }

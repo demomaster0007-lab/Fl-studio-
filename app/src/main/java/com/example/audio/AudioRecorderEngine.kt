@@ -25,6 +25,9 @@ class AudioRecorderEngine(private val sampleRate: Int) {
     private val _liveWaveform = MutableStateFlow<List<Float>>(emptyList())
     val liveWaveform: StateFlow<List<Float>> = _liveWaveform.asStateFlow()
 
+    private val _tunerReading = MutableStateFlow(TunerReading())
+    val tunerReading: StateFlow<TunerReading> = _tunerReading.asStateFlow()
+
     @Volatile
     var inputGain: Float = 1.0f
 
@@ -91,6 +94,10 @@ class AudioRecorderEngine(private val sampleRate: Int) {
                                 sampleCounter = 0
                             }
                         }
+                        if (read >= 512) {
+                            val tunerWin = floatChunk.copyOfRange(0, minOf(read, 2048))
+                            _tunerReading.value = AudioIntelligence.detectLiveTuner(tunerWin, sampleRate)
+                        }
                         _inputLevel.value = blockPeak
                         synchronized(recordedBuffer) {
                             for (i in 0 until read) recordedBuffer.add(floatChunk[i])
@@ -106,9 +113,14 @@ class AudioRecorderEngine(private val sampleRate: Int) {
                 } catch (_: Throwable) {}
                 recorder.release()
                 _inputLevel.value = 0f
+                _tunerReading.value = TunerReading()
             }
         }
         return true
+    }
+
+    fun analyzeBufferForTuner(pcm: FloatArray) {
+        _tunerReading.value = AudioIntelligence.detectLiveTuner(pcm, sampleRate)
     }
 
     fun stopRecordingAndSave(outputFile: File, noiseReduction: Float = 0f): DecodedAudio? {

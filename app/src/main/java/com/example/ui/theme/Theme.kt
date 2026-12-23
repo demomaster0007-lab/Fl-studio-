@@ -5,10 +5,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
-private val PulseRackColorScheme = darkColorScheme(
-    primary = StudioAmber,
+private fun buildStudioColorScheme(accent: Color) = darkColorScheme(
+    primary = accent,
     onPrimary = StudioObsidian,
     primaryContainer = StudioCardElevated,
     onPrimaryContainer = StudioAmberGlow,
@@ -40,10 +41,11 @@ private val StudioShapes = Shapes(
 
 @Composable
 fun MyApplicationTheme(
+    accentOverride: Color = StudioAmber,
     content: @Composable () -> Unit
 ) {
     MaterialTheme(
-        colorScheme = PulseRackColorScheme,
+        colorScheme = buildStudioColorScheme(accentOverride),
         typography = StudioTypography,
         shapes = StudioShapes,
         content = content

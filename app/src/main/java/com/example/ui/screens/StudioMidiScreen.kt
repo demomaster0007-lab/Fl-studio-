@@ -48,6 +48,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.example.audio.TunerReading
 import com.example.midi.MidiDeviceDescriptor
 import com.example.midi.MidiEventLog
 import com.example.model.AudioClip
@@ -68,6 +69,7 @@ import com.example.ui.theme.TextPrimary
 import com.example.viewmodel.DawUiState
 import com.example.viewmodel.DawViewModel
 import com.example.viewmodel.MixerPreset
+import kotlin.math.abs
 import kotlin.math.max
 
 @Composable
@@ -75,6 +77,7 @@ fun StudioMidiScreen(
     state: DawUiState,
     inputLevel: Float,
     liveRecWaveform: List<Float>,
+    tunerReading: TunerReading,
     midiDevices: List<MidiDeviceDescriptor>,
     midiLogs: List<MidiEventLog>,
     viewModel: DawViewModel,
@@ -170,6 +173,60 @@ fun StudioMidiScreen(
                     val vTrack = state.project.tracks.find { it.type == TrackType.AUDIO } ?: state.project.tracks.firstOrNull()
                     if (vTrack != null) viewModel.applyMixerPreset(vTrack.mixerChannelId, MixerPreset.VOCAL_PRESENCE)
                 }, activeColor = StudioEmerald)
+                StudioChipButton(
+                    label = if (state.project.punchInEnabled) "Punch-In ON" else "Punch-In",
+                    selected = state.project.punchInEnabled,
+                    onClick = { viewModel.setPunchInConfig(enabled = !state.project.punchInEnabled) },
+                    activeColor = StudioAmber,
+                    testTag = "vocal_punch_toggle"
+                )
+                if (state.project.punchInEnabled) {
+                    StudioChipButton("In:${state.project.punchInBeat.toInt()}b+", false, {
+                        viewModel.setPunchInConfig(startBeat = (state.project.punchInBeat + 1f) % 32f)
+                    })
+                    StudioChipButton("Out:${state.project.punchOutBeat.toInt()}b+", false, {
+                        viewModel.setPunchInConfig(endBeat = state.project.punchOutBeat + 2f)
+                    })
+                }
+            }
+
+            // Live Pitch Tuner Readout
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(StudioCard)
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("TUNER", style = MaterialTheme.typography.labelSmall, color = StudioCyan)
+                Text(
+                    text = if (tunerReading.hz > 10f) "${tunerReading.noteName} (${tunerReading.hz.toInt()} Hz)" else "--",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = if (abs(tunerReading.centsOffset) < 10f && tunerReading.hz > 10f) StudioEmerald else StudioAmber
+                )
+                val centsNorm = ((tunerReading.centsOffset + 50f) / 100f).coerceIn(0f, 1f)
+                Canvas(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(10.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(StudioObsidian)
+                ) {
+                    val mid = size.width / 2f
+                    drawLine(StudioBorder, Offset(mid, 0f), Offset(mid, size.height), 1.5.dp.toPx())
+                    if (tunerReading.hz > 10f) {
+                        val cx = centsNorm * size.width
+                        val col = if (abs(tunerReading.centsOffset) < 10f) StudioEmerald else StudioAmber
+                        drawCircle(col, radius = 4.dp.toPx(), center = Offset(cx, size.height / 2f))
+                    }
+                }
+                Text(
+                    text = if (tunerReading.hz > 10f) String.format("%+.0fc", tunerReading.centsOffset) else "0c",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextMuted
+                )
             }
 
             Row(

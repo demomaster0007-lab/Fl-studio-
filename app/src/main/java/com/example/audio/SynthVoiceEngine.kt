@@ -4,7 +4,10 @@ import com.example.model.DrumKitType
 import com.example.model.DrumVoiceType
 import com.example.model.InstrumentType
 import com.example.model.LfoTarget
+import com.example.model.ModDestination
+import com.example.model.ModSource
 import com.example.model.SynthConfig
+import com.example.model.SynthEngineMode
 import com.example.model.SynthFilterType
 import com.example.model.SynthWaveform
 import kotlin.math.PI
@@ -26,7 +29,11 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
         var active: Boolean = false,
         var trackId: String = "",
         var midiNote: Int = 60,
+        var currentMidiFloat: Float = 60f,
+        var targetMidiFloat: Float = 60f,
         var velocity: Float = 0.8f,
+        var releaseRate: Float = 0.5f,
+        var modWheel: Float = 0f,
         var instrument: InstrumentType = InstrumentType.GRAND_PIANO,
         var synthConfig: SynthConfig = SynthConfig(),
         var drumVoice: DrumVoiceType? = null,
@@ -41,6 +48,7 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
         // Oscillator phases (up to 7 unison)
         val phases: FloatArray = FloatArray(7),
         val osc2Phases: FloatArray = FloatArray(7),
+        var osc3Phase: Float = 0f,
         var lfoPhase: Float = 0f,
         // SVF filter states
         var lpState: Float = 0f,
@@ -51,10 +59,12 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
         var ksBuffer: FloatArray? = null,
         var ksIndex: Int = 0,
         var ksPrev: Float = 0f,
-        // Custom PCM sample playback
+        // Custom PCM sample playback & granular state
         var sampleData: FloatArray? = null,
         var samplePos: Double = 0.0,
         var sampleStep: Double = 1.0,
+        var grainPos: Float = 0f,
+        var grainPhase: Float = 0f,
         // Drum synthesis state
         var drumPhase: Float = 0f,
         var drumPhase2: Float = 0f,
@@ -64,6 +74,7 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
 
     private val voices = Array(maxVoices) { Voice() }
     private val sampleCache = HashMap<String, FloatArray>()
+    private val lastTrackNoteMap = HashMap<String, Float>()
     private val rng = Random(42)
 
     fun registerSample(key: String, pcm: FloatArray) {
@@ -82,6 +93,8 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
         synthConfig: SynthConfig,
         pitchOffsetSemitones: Float = 0f,
         pan: Float = 0f,
+        releaseRate: Float = 0.5f,
+        modWheel: Float = 0f,
         customSampleKey: String? = null
     ) {
         val v = allocateVoice()
@@ -89,7 +102,18 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
         v.active = true
         v.trackId = trackId
         v.midiNote = midiNote.coerceIn(12, 120)
+        v.targetMidiFloat = v.midiNote.toFloat()
+        val prevNote = lastTrackNoteMap[trackId]
+        v.currentMidiFloat = if (synthConfig.portamentoEnabled && synthConfig.glideSec > 0.005f && prevNote != null) {
+            prevNote
+        } else {
+            v.targetMidiFloat
+        }
+        lastTrackNoteMap[trackId] = v.targetMidiFloat
+
         v.velocity = velocity.coerceIn(0.05f, 1.0f)
+        v.releaseRate = releaseRate.coerceIn(0.05f, 1.0f)
+        v.modWheel = modWheel.coerceIn(0f, 1f)
         v.instrument = instrument
         v.synthConfig = synthConfig
         v.drumVoice = null
@@ -107,7 +131,6 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
             val len = max(16, (sampleRate / freq).toInt())
             val buf = FloatArray(len)
             for (i in 0 until len) {
-                // Brighter pluck excitation
                 buf[i] = (rng.nextFloat() * 2f - 1f) * (if (instrument == InstrumentType.ELECTRIC_GUITAR) 0.9f else 0.75f)
             }
             v.ksBuffer = buf
@@ -191,7 +214,6 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
 
     private fun allocateVoice(): Voice {
         for (v in voices) if (!v.active) return v
-        // Steal oldest released voice first, else oldest voice
         var candidate = voices[0]
         for (v in voices) {
             if (v.released && !candidate.released) candidate = v
@@ -209,6 +231,7 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
         v.envLevel = 0f
         v.releaseStartLevel = 0f
         v.lfoPhase = 0f
+        v.osc3Phase = 0f
         v.lpState = 0f
         v.bpState = 0f
         v.lpState2 = 0f
@@ -218,6 +241,8 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
         v.ksPrev = 0f
         v.sampleData = null
         v.samplePos = 0.0
+        v.grainPos = 0f
+        v.grainPhase = 0f
         v.drumPhase = 0f
         v.drumPhase2 = 0f
         v.noiseState = 0f
@@ -249,13 +274,11 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
         trackPitchMod: Float,
         trackCutoffModHz: Float?
     ) {
-        val panAngle = (v.pan + 1f) * 0.25f * PI.toFloat()
-        val gainL = cos(panAngle) * v.velocity * 0.36f
-        val gainR = sin(panAngle) * v.velocity * 0.36f
-
-        // 1) Custom PCM Sample playback
         val pcm = v.sampleData
-        if (pcm != null) {
+        if (pcm != null && !(v.instrument == InstrumentType.SYNTHESIZER && v.synthConfig.engineMode == SynthEngineMode.GRANULAR)) {
+            val panAngle = (v.pan + 1f) * 0.25f * PI.toFloat()
+            val gainL = cos(panAngle) * v.velocity * 0.55f
+            val gainR = sin(panAngle) * v.velocity * 0.55f
             val len = pcm.size
             for (i in 0 until frames) {
                 val idx = v.samplePos.toInt()
@@ -266,35 +289,46 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
                 val frac = (v.samplePos - idx).toFloat()
                 val s = pcm[idx] * (1f - frac) + pcm[idx + 1] * frac
                 val env = if (v.released) {
-                    val rel = max(0f, 1f - v.releaseSamples / (0.04f * sampleRate))
+                    val rel = max(0f, 1f - v.releaseSamples / (0.06f * sampleRate * (0.4f + v.releaseRate)))
                     v.releaseSamples++
                     if (rel <= 0.001f) { v.active = false; break }
                     rel
                 } else 1f
-                outLeft[i] += s * gainL * env * 1.6f
-                outRight[i] += s * gainR * env * 1.6f
+                outLeft[i] += s * gainL * env
+                outRight[i] += s * gainR * env
                 v.samplePos += v.sampleStep
                 v.ageSamples++
             }
             return
         }
 
-        // 2) Drum voice synthesis
         val drum = v.drumVoice
         if (drum != null) {
-            renderDrumVoice(v, drum, outLeft, outRight, frames, gainL * 1.9f, gainR * 1.9f)
+            val panAngle = (v.pan + 1f) * 0.25f * PI.toFloat()
+            val gainL = cos(panAngle) * v.velocity * 0.68f
+            val gainR = sin(panAngle) * v.velocity * 0.68f
+            renderDrumVoice(v, drum, outLeft, outRight, frames, gainL, gainR)
             return
         }
 
-        // 3) Melodic & Harmonic instruments
-        val baseNote = v.midiNote + v.pitchOffsetSemitones + trackPitchMod
-        val baseFreq = midiToFreq(baseNote)
+        val glideAlpha = if (v.synthConfig.portamentoEnabled && v.synthConfig.glideSec > 0.005f) {
+            1f - exp(-1f / (v.synthConfig.glideSec * sampleRate))
+        } else 1f
 
         for (i in 0 until frames) {
+            if (glideAlpha < 1f) {
+                v.currentMidiFloat += (v.targetMidiFloat - v.currentMidiFloat) * glideAlpha
+            } else {
+                v.currentMidiFloat = v.targetMidiFloat
+            }
+            val baseNote = v.currentMidiFloat + v.pitchOffsetSemitones + trackPitchMod
+            val baseFreq = midiToFreq(baseNote)
+
             val tSec = v.ageSamples / sampleRate
             val env = computeEnvelope(v, tSec)
             if (!v.active) break
 
+            var dynPan = v.pan
             val sampleMono = when (v.instrument) {
                 InstrumentType.GRAND_PIANO -> renderGrandPiano(v, baseFreq, tSec)
                 InstrumentType.ELECTRIC_PIANO -> renderElectricPiano(v, baseFreq, tSec)
@@ -310,7 +344,11 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
                 InstrumentType.CELLO -> renderBowedString(v, baseFreq, tSec, bright = false)
                 InstrumentType.FLUTE -> renderFlute(v, baseFreq, tSec)
                 InstrumentType.ORGAN -> renderOrgan(v, baseFreq)
-                InstrumentType.SYNTHESIZER -> renderAdvancedSynth(v, baseFreq, env, trackCutoffModHz)
+                InstrumentType.SYNTHESIZER -> {
+                    val (sig, modPan) = renderAdvancedSynth(v, baseFreq, env, trackCutoffModHz)
+                    dynPan = (v.pan + modPan).coerceIn(-1f, 1f)
+                    sig
+                }
                 InstrumentType.PADS -> renderPads(v, baseFreq, tSec, trackCutoffModHz)
                 InstrumentType.CHOIR -> renderChoir(v, baseFreq, tSec)
                 InstrumentType.BRASS -> renderBrass(v, baseFreq, tSec, trackCutoffModHz)
@@ -319,7 +357,6 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
                 InstrumentType.DRUMS -> 0f
             }
 
-            // Optional layered sound in Synthesizer
             val finalSample = if (v.instrument == InstrumentType.SYNTHESIZER &&
                 v.synthConfig.layerInstrument != null &&
                 v.synthConfig.layerInstrument != InstrumentType.SYNTHESIZER
@@ -334,6 +371,9 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
                 sampleMono
             }
 
+            val panAngle = (dynPan + 1f) * 0.25f * PI.toFloat()
+            val gainL = cos(panAngle) * v.velocity * 0.36f
+            val gainR = sin(panAngle) * v.velocity * 0.36f
             outLeft[i] += finalSample * env * gainL
             outRight[i] += finalSample * env * gainR
             v.ageSamples++
@@ -341,35 +381,36 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
     }
 
     private fun computeEnvelope(v: Voice, tSec: Float): Float {
+        val relScale = 0.4f + v.releaseRate * 1.2f
         val (atk, dec, sus, rel) = when (v.instrument) {
             InstrumentType.GRAND_PIANO, InstrumentType.ACOUSTIC_PIANO ->
-                floatArrayOf(0.004f, 1.4f, 0.12f, 0.32f)
+                floatArrayOf(0.004f, 1.4f, 0.12f, 0.32f * relScale)
             InstrumentType.ELECTRIC_PIANO ->
-                floatArrayOf(0.005f, 1.2f, 0.22f, 0.35f)
+                floatArrayOf(0.005f, 1.2f, 0.22f, 0.35f * relScale)
             InstrumentType.SYNTH_PIANO ->
-                floatArrayOf(0.008f, 0.8f, 0.35f, 0.28f)
+                floatArrayOf(0.008f, 0.8f, 0.35f, 0.28f * relScale)
             InstrumentType.BASS, InstrumentType.ELECTRIC_BASS ->
-                floatArrayOf(0.006f, 0.55f, 0.30f, 0.16f)
+                floatArrayOf(0.006f, 0.55f, 0.30f, 0.16f * relScale)
             InstrumentType.SYNTH_BASS ->
-                floatArrayOf(0.005f, 0.35f, 0.55f, 0.14f)
+                floatArrayOf(0.005f, 0.35f, 0.55f, 0.14f * relScale)
             InstrumentType.ACOUSTIC_GUITAR, InstrumentType.ELECTRIC_GUITAR ->
-                floatArrayOf(0.002f, 1.6f, 0.08f, 0.22f)
+                floatArrayOf(0.002f, 1.6f, 0.08f, 0.22f * relScale)
             InstrumentType.STRINGS, InstrumentType.PADS, InstrumentType.CHOIR ->
-                floatArrayOf(0.22f, 0.6f, 0.85f, 0.55f)
+                floatArrayOf(0.22f, 0.6f, 0.85f, 0.55f * relScale)
             InstrumentType.VIOLIN, InstrumentType.CELLO ->
-                floatArrayOf(0.09f, 0.35f, 0.82f, 0.28f)
+                floatArrayOf(0.09f, 0.35f, 0.82f, 0.28f * relScale)
             InstrumentType.FLUTE ->
-                floatArrayOf(0.06f, 0.25f, 0.78f, 0.20f)
+                floatArrayOf(0.06f, 0.25f, 0.78f, 0.20f * relScale)
             InstrumentType.ORGAN ->
-                floatArrayOf(0.008f, 0.1f, 0.95f, 0.08f)
+                floatArrayOf(0.008f, 0.1f, 0.95f, 0.08f * relScale)
             InstrumentType.BRASS ->
-                floatArrayOf(0.055f, 0.25f, 0.80f, 0.20f)
+                floatArrayOf(0.055f, 0.25f, 0.80f, 0.20f * relScale)
             InstrumentType.SYNTHESIZER ->
                 floatArrayOf(
                     v.synthConfig.attackSec.coerceAtLeast(0.002f),
                     v.synthConfig.decaySec.coerceAtLeast(0.01f),
                     v.synthConfig.sustainLevel.coerceIn(0f, 1f),
-                    v.synthConfig.releaseSec.coerceAtLeast(0.01f)
+                    (v.synthConfig.releaseSec * relScale).coerceAtLeast(0.01f)
                 )
             InstrumentType.PERCUSSION, InstrumentType.SOUND_EFFECTS ->
                 floatArrayOf(0.003f, 0.5f, 0.0f, 0.15f)
@@ -396,7 +437,6 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
             sus + (1f - sus) * exp(-3.5f * (d / dec))
         }
         v.envLevel = level
-        // Auto-stop percussive finite voices
         if (sus <= 0.01f && tSec > atk + dec * 2.5f) {
             v.active = false
         }
@@ -416,11 +456,10 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
         val p4 = advancePhase(v.phases[3], freq * 4.010f).also { v.phases[3] = it }
         val bright = exp(-tSec * (2.5f + freq * 0.003f)) * v.velocity
         val hammer = if (tSec < 0.014f) (rng.nextFloat() * 2f - 1f) * (1f - tSec / 0.014f) * 0.25f else 0f
-        val body = sin(TWO_PI * p1) * 0.62f +
+        return sin(TWO_PI * p1) * 0.62f +
             sin(TWO_PI * p2) * (0.28f * (0.4f + bright)) +
             sin(TWO_PI * p3) * (0.16f * bright) +
-            sin(TWO_PI * p4) * (0.10f * bright * bright)
-        return body + hammer
+            sin(TWO_PI * p4) * (0.10f * bright * bright) + hammer
     }
 
     private fun renderAcousticPiano(v: Voice, freq: Float, tSec: Float): Float {
@@ -463,8 +502,7 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
         val saw = 2f * p1 - 1f
         val sub = sin(TWO_PI * p1)
         val pluck = 350f + 2200f * exp(-tSec * 7.5f) * v.velocity
-        val filtered = runSvf(v, saw * 0.65f + sub * 0.55f, pluck, 0.35f, SynthFilterType.LOWPASS)
-        return tanh(filtered * 1.35f)
+        return tanh(runSvf(v, saw * 0.65f + sub * 0.55f, pluck, 0.35f, SynthFilterType.LOWPASS) * 1.35f)
     }
 
     private fun renderSynthBass(v: Voice, freq: Float, tSec: Float): Float {
@@ -507,8 +545,7 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
         val p1 = advancePhase(v.phases[0], freq * vib).also { v.phases[0] = it }
         val p2 = advancePhase(v.phases[1], freq * 1.003f * vib).also { v.phases[1] = it }
         val raw = (2f * p1 - 1f) * 0.55f + (2f * p2 - 1f) * 0.45f
-        val cutoff = if (bright) 3400f else 1350f
-        return runSvf(v, raw, cutoff, 0.35f, SynthFilterType.LOWPASS)
+        return runSvf(v, raw, if (bright) 3400f else 1350f, 0.35f, SynthFilterType.LOWPASS)
     }
 
     private fun renderFlute(v: Voice, freq: Float, tSec: Float): Float {
@@ -537,42 +574,119 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
         freq: Float,
         env: Float,
         trackCutoffModHz: Float?
-    ): Float {
+    ): Pair<Float, Float> {
         val cfg = v.synthConfig
         val lfoPhase = advancePhase(v.lfoPhase, cfg.lfoRateHz.coerceIn(0.1f, 30f)).also { v.lfoPhase = it }
         val lfoVal = sin(TWO_PI * lfoPhase)
 
-        val pitchModFactor = if (cfg.lfoTarget == LfoTarget.PITCH) {
-            2f.pow((lfoVal * cfg.lfoDepth * 2f) / 12f)
-        } else 1f
-
-        val unisonCount = cfg.unisonVoices.coerceIn(1, 7)
-        val osc2Factor = 2f.pow(cfg.osc2Octave.toFloat())
-        var mixSum = 0f
-
-        for (u in 0 until unisonCount) {
-            val spread = if (unisonCount == 1) 0f else (u.toFloat() / (unisonCount - 1) - 0.5f) * 2f
-            val detuneFactor = 2f.pow((spread * cfg.detuneCents) / 1200f)
-            val f1 = freq * detuneFactor * pitchModFactor
-            val f2 = freq * osc2Factor * detuneFactor * pitchModFactor
-
-            val p1 = advancePhase(v.phases[u], f1).also { v.phases[u] = it }
-            val p2 = advancePhase(v.osc2Phases[u], f2).also { v.osc2Phases[u] = it }
-
-            val s1 = evalWaveform(cfg.osc1Waveform, p1)
-            val s2 = evalWaveform(cfg.osc2Waveform, p2)
-            mixSum += s1 * (1f - cfg.osc2Mix * 0.5f) + s2 * cfg.osc2Mix
+        // Evaluate Modulation Matrix
+        var matCutoff = 0f
+        var matPitch = 0f
+        var matFm = 0f
+        var matWt = 0f
+        var matPan = 0f
+        for (slot in cfg.modMatrix) {
+            if (abs(slot.amount) < 0.01f) continue
+            val srcVal = when (slot.source) {
+                ModSource.LFO -> lfoVal
+                ModSource.AMP_ENV -> env
+                ModSource.VELOCITY -> v.velocity
+            }
+            when (slot.destination) {
+                ModDestination.CUTOFF -> matCutoff += srcVal * slot.amount
+                ModDestination.PITCH -> matPitch += srcVal * slot.amount
+                ModDestination.FM_INDEX -> matFm += srcVal * slot.amount
+                ModDestination.WT_POS -> matWt += srcVal * slot.amount
+                ModDestination.PAN -> matPan += srcVal * slot.amount
+            }
         }
-        mixSum /= unisonCount.toFloat()
+
+        val lfoPitchMod = if (cfg.lfoTarget == LfoTarget.PITCH) lfoVal * (cfg.lfoDepth + v.modWheel * 0.4f) * 2f else 0f
+        val pitchModFactor = 2f.pow((lfoPitchMod + matPitch * 4f) / 12f)
+
+        val mixSum = when (cfg.engineMode) {
+            SynthEngineMode.SUBTRACTIVE -> {
+                val unisonCount = cfg.unisonVoices.coerceIn(1, 7)
+                val osc2Factor = 2f.pow(cfg.osc2Octave.toFloat())
+                var acc = 0f
+                for (u in 0 until unisonCount) {
+                    val spread = if (unisonCount == 1) 0f else (u.toFloat() / (unisonCount - 1) - 0.5f) * 2f
+                    val detuneFactor = 2f.pow((spread * cfg.detuneCents) / 1200f)
+                    val p1 = advancePhase(v.phases[u], freq * detuneFactor * pitchModFactor).also { v.phases[u] = it }
+                    val p2 = advancePhase(v.osc2Phases[u], freq * osc2Factor * detuneFactor * pitchModFactor).also { v.osc2Phases[u] = it }
+                    acc += evalWaveform(cfg.osc1Waveform, p1) * (1f - cfg.osc2Mix * 0.5f) + evalWaveform(cfg.osc2Waveform, p2) * cfg.osc2Mix
+                }
+                acc / unisonCount
+            }
+
+            SynthEngineMode.THREE_X_OSC -> {
+                val p1 = advancePhase(v.phases[0], freq * pitchModFactor).also { v.phases[0] = it }
+                val p2 = advancePhase(v.osc2Phases[0], freq * 2f.pow(cfg.osc2Octave.toFloat()) * pitchModFactor).also { v.osc2Phases[0] = it }
+                val p3 = advancePhase(v.osc3Phase, freq * 2f.pow(cfg.osc3Semitones / 12f) * pitchModFactor).also { v.osc3Phase = it }
+                val s1 = evalWaveform(cfg.osc1Waveform, p1)
+                val s2 = evalWaveform(cfg.osc2Waveform, p2)
+                val s3 = evalWaveform(cfg.osc3Waveform, p3)
+                (s1 + s2 * cfg.osc2Mix + s3 * cfg.osc3Mix) / (1f + cfg.osc2Mix + cfg.osc3Mix)
+            }
+
+            SynthEngineMode.WAVETABLE -> {
+                val wtPos = (cfg.wavetablePos + matWt + if (cfg.lfoTarget == LfoTarget.WAVETABLE_POS) lfoVal * cfg.lfoDepth * 0.5f else 0f).coerceIn(0f, 1f)
+                val p = advancePhase(v.phases[0], freq * pitchModFactor).also { v.phases[0] = it }
+                val sine = sin(TWO_PI * p)
+                val tri = 1f - 4f * abs(p - 0.5f)
+                val saw = 2f * p - 1f
+                val pulse = if (p < (0.5f - wtPos * 0.35f)) 0.85f else -0.85f
+                when {
+                    wtPos < 0.33f -> sine * (1f - wtPos * 3f) + tri * (wtPos * 3f)
+                    wtPos < 0.66f -> tri * (1f - (wtPos - 0.33f) * 3f) + saw * ((wtPos - 0.33f) * 3f)
+                    else -> saw * (1f - (wtPos - 0.66f) * 3f) + pulse * ((wtPos - 0.66f) * 3f)
+                }
+            }
+
+            SynthEngineMode.FM_SYNTH -> {
+                val pCar = advancePhase(v.phases[0], freq * pitchModFactor).also { v.phases[0] = it }
+                val pMod = advancePhase(v.osc2Phases[0], freq * cfg.fmRatio.coerceIn(0.25f, 12f) * pitchModFactor).also { v.osc2Phases[0] = it }
+                val idx = (cfg.fmIndex + matFm * 3f).coerceIn(0f, 8f) * (0.3f + env * 0.7f)
+                sin(TWO_PI * pCar + idx * sin(TWO_PI * pMod))
+            }
+
+            SynthEngineMode.ADDITIVE -> {
+                val tilt = cfg.additiveTilt.coerceIn(0f, 1f)
+                var sum = 0f
+                for (h in 1..6) {
+                    val p = advancePhase(v.phases[h], freq * h * pitchModFactor).also { v.phases[h] = it }
+                    val weight = (1f / h.toFloat().pow(1.4f - tilt * 0.9f))
+                    sum += sin(TWO_PI * p) * weight
+                }
+                sum * 0.55f
+            }
+
+            SynthEngineMode.GRANULAR -> {
+                val pcm = v.sampleData
+                if (pcm != null && pcm.isNotEmpty()) {
+                    val grainSamples = ((cfg.grainSizeMs / 1000f) * sampleRate).coerceIn(128f, 8192f)
+                    v.grainPhase += 1f / grainSamples
+                    if (v.grainPhase >= 1f) {
+                        v.grainPhase = 0f
+                        v.grainPos = (v.grainPos + (1f - cfg.grainScatter) * 0.08f + rng.nextFloat() * cfg.grainScatter * 0.35f) % 1f
+                    }
+                    val idx = ((v.grainPos * pcm.size).toInt() + (v.grainPhase * grainSamples).toInt()) % pcm.size
+                    val window = 0.5f * (1f - cos(TWO_PI * v.grainPhase))
+                    pcm[idx.coerceIn(0, pcm.lastIndex)] * window * 1.4f
+                } else {
+                    val p = advancePhase(v.phases[0], freq * pitchModFactor).also { v.phases[0] = it }
+                    val grainEnv = 0.5f * (1f - cos(TWO_PI * ((v.ageSamples % 1024) / 1024f)))
+                    (2f * p - 1f) * grainEnv
+                }
+            }
+        }
 
         var cutoff = trackCutoffModHz ?: cfg.cutoffHz
         cutoff += cfg.filterEnvAmount * env * 6000f
-        if (cfg.lfoTarget == LfoTarget.FILTER_CUTOFF) {
-            cutoff *= (1f + lfoVal * cfg.lfoDepth * 0.75f)
-        }
+        cutoff *= (1f + matCutoff * 0.8f + if (cfg.lfoTarget == LfoTarget.FILTER_CUTOFF) lfoVal * cfg.lfoDepth * 0.75f else 0f)
         val filtered = runSvf(v, mixSum, cutoff.coerceIn(60f, 18000f), cfg.resonance, cfg.filterType)
         val ampMod = if (cfg.lfoTarget == LfoTarget.AMP) (1f - cfg.lfoDepth * 0.5f * (0.5f - 0.5f * lfoVal)) else 1f
-        return filtered * ampMod
+        return (filtered * ampMod) to matPan
     }
 
     private fun renderPads(v: Voice, freq: Float, tSec: Float, trackCutoffModHz: Float?): Float {
@@ -593,7 +707,6 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
         val p1 = advancePhase(v.phases[0], f).also { v.phases[0] = it }
         val p2 = advancePhase(v.phases[1], f * 1.005f).also { v.phases[1] = it }
         val raw = ((2f * p1 - 1f) + (2f * p2 - 1f)) * 0.5f
-        // Dual formant "Ah" filter around 730Hz and 1090Hz
         val f1 = runSvf(v, raw, 730f, 0.68f, SynthFilterType.BANDPASS)
         val f2 = runSvf2(v, raw, 1120f, 0.65f)
         return (f1 * 0.7f + f2 * 0.45f) * 1.6f
@@ -646,23 +759,20 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
             var s = 0f
             when (drum) {
                 DrumVoiceType.KICK -> {
-                    val dur = 0.38f
-                    if (t > dur) { v.active = false; break }
+                    if (t > 0.38f) { v.active = false; break }
                     val f = (46f + 135f * exp(-t * 34f)) * pitchScale * kitTone
                     v.drumPhase = advancePhase(v.drumPhase, f)
                     val click = if (t < 0.012f) (1f - t / 0.012f) * 0.45f else 0f
                     s = tanh((sin(TWO_PI * v.drumPhase) + click) * 1.45f) * exp(-t * 7.5f)
                 }
                 DrumVoiceType.SUB_808 -> {
-                    val dur = 0.85f
-                    if (t > dur) { v.active = false; break }
+                    if (t > 0.85f) { v.active = false; break }
                     val f = (38f + 90f * exp(-t * 40f)) * pitchScale
                     v.drumPhase = advancePhase(v.drumPhase, f)
                     s = tanh(sin(TWO_PI * v.drumPhase) * 1.55f) * exp(-t * 2.9f)
                 }
                 DrumVoiceType.SNARE -> {
-                    val dur = 0.24f
-                    if (t > dur) { v.active = false; break }
+                    if (t > 0.24f) { v.active = false; break }
                     val f = (175f + 85f * exp(-t * 45f)) * pitchScale * kitTone
                     v.drumPhase = advancePhase(v.drumPhase, f)
                     val body = sin(TWO_PI * v.drumPhase) * exp(-t * 18f) * 0.65f
@@ -670,8 +780,7 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
                     s = tanh((body + noise) * 1.3f)
                 }
                 DrumVoiceType.CLAP -> {
-                    val dur = 0.25f
-                    if (t > dur) { v.active = false; break }
+                    if (t > 0.25f) { v.active = false; break }
                     val burst = when {
                         t < 0.012f -> 1f
                         t < 0.024f -> 0.25f
@@ -679,42 +788,32 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
                         else -> exp(-(t - 0.036f) * 16f)
                     }
                     val n = rng.nextFloat() * 2f - 1f
-                    val bp = runSvf(v, n, 1450f * pitchScale, 0.45f, SynthFilterType.BANDPASS)
-                    s = bp * burst * 1.5f
+                    s = runSvf(v, n, 1450f * pitchScale, 0.45f, SynthFilterType.BANDPASS) * burst * 1.5f
                 }
                 DrumVoiceType.CLOSED_HAT -> {
-                    val dur = 0.085f
-                    if (t > dur) { v.active = false; break }
-                    val n = (rng.nextFloat() * 2f - 1f)
-                    val hp = runSvf(v, n, 6500f * pitchScale, 0.3f, SynthFilterType.HIGHPASS)
-                    s = hp * exp(-t * 42f) * 0.85f
+                    if (t > 0.085f) { v.active = false; break }
+                    val n = rng.nextFloat() * 2f - 1f
+                    s = runSvf(v, n, 6500f * pitchScale, 0.3f, SynthFilterType.HIGHPASS) * exp(-t * 42f) * 0.85f
                 }
                 DrumVoiceType.OPEN_HAT -> {
-                    val dur = 0.42f
-                    if (t > dur) { v.active = false; break }
-                    val n = (rng.nextFloat() * 2f - 1f)
-                    val hp = runSvf(v, n, 5800f * pitchScale, 0.35f, SynthFilterType.HIGHPASS)
-                    s = hp * exp(-t * 7.5f) * 0.85f
+                    if (t > 0.42f) { v.active = false; break }
+                    val n = rng.nextFloat() * 2f - 1f
+                    s = runSvf(v, n, 5800f * pitchScale, 0.35f, SynthFilterType.HIGHPASS) * exp(-t * 7.5f) * 0.85f
                 }
                 DrumVoiceType.PERC -> {
-                    val dur = 0.14f
-                    if (t > dur) { v.active = false; break }
+                    if (t > 0.14f) { v.active = false; break }
                     val f1 = 420f * pitchScale * kitTone
                     v.drumPhase = advancePhase(v.drumPhase, f1)
                     v.drumPhase2 = advancePhase(v.drumPhase2, f1 * 1.48f)
                     s = (sin(TWO_PI * v.drumPhase) + sin(TWO_PI * v.drumPhase2) * 0.6f) * exp(-t * 24f) * 0.7f
                 }
                 DrumVoiceType.CRASH -> {
-                    val dur = 0.95f
-                    if (t > dur) { v.active = false; break }
-                    val n = (rng.nextFloat() * 2f - 1f)
-                    val hp = runSvf(v, n, 3800f * pitchScale, 0.25f, SynthFilterType.HIGHPASS)
-                    s = hp * exp(-t * 3.2f) * 0.85f
+                    if (t > 0.95f) { v.active = false; break }
+                    val n = rng.nextFloat() * 2f - 1f
+                    s = runSvf(v, n, 3800f * pitchScale, 0.25f, SynthFilterType.HIGHPASS) * exp(-t * 3.2f) * 0.85f
                 }
             }
-            if (v.drumKit == DrumKitType.LOFI_BOOM) {
-                s = tanh(s * 1.35f) * 0.88f
-            }
+            if (v.drumKit == DrumKitType.LOFI_BOOM) s = tanh(s * 1.35f) * 0.88f
             outL[i] += s * gainL
             outR[i] += s * gainR
             v.ageSamples++
@@ -734,13 +833,7 @@ class PolySynthPool(private val sampleRate: Float, private val maxVoices: Int = 
         SynthWaveform.NOISE -> rng.nextFloat() * 2f - 1f
     }
 
-    private fun runSvf(
-        v: Voice,
-        input: Float,
-        cutoffHz: Float,
-        resonance: Float,
-        type: SynthFilterType
-    ): Float {
+    private fun runSvf(v: Voice, input: Float, cutoffHz: Float, resonance: Float, type: SynthFilterType): Float {
         val f = min(0.85f, 2f * sin(PI.toFloat() * cutoffHz.coerceIn(40f, sampleRate * 0.42f) / sampleRate))
         val q = (1f - resonance.coerceIn(0f, 0.92f)).coerceAtLeast(0.08f)
         val hp = input - v.lpState - q * v.bpState

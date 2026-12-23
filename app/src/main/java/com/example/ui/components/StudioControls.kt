@@ -48,6 +48,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.audio.AudioIntelligence
 import com.example.audio.MeterReading
 import com.example.model.MusicalScale
 import com.example.ui.theme.StudioAmber
@@ -425,9 +426,11 @@ fun LivePerformancePianoDrawer(
     scale: MusicalScale,
     scaleRoot: Int,
     instrumentLabel: String,
+    activeNotes: Set<Int> = emptySet(),
+    lastVelocity: Float = 0.85f,
     onOctaveShift: (Int) -> Unit,
     onToggleSustain: () -> Unit,
-    onNoteOn: (Int) -> Unit,
+    onNoteOn: (Int, Float) -> Unit,
     onNoteOff: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -436,14 +439,17 @@ fun LivePerformancePianoDrawer(
     val baseMidi = (octave + 1) * 12
     val whiteOffsets = listOf(0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23, 24)
     val blackOffsets = listOf(1 to 0.7f, 3 to 1.7f, 6 to 3.7f, 8 to 4.7f, 10 to 5.7f, 13 to 7.7f, 15 to 8.7f, 18 to 10.7f, 20 to 11.7f, 22 to 12.7f)
+    val detectedChord = remember(activeNotes) {
+        AudioIntelligence.detectChordName(activeNotes)
+    }
 
-    fun triggerDown(midi: Int) {
+    fun triggerDown(midi: Int, velocity: Float) {
         if (activeKeys[midi] == true) return
         activeKeys[midi] = true
         if (chordMode) {
-            listOf(0, 4, 7).forEach { onNoteOn((midi + it).coerceIn(21, 108)) }
+            listOf(0, 4, 7).forEach { onNoteOn((midi + it).coerceIn(21, 108), velocity) }
         } else {
-            onNoteOn(midi)
+            onNoteOn(midi, velocity)
         }
     }
 
@@ -469,14 +475,31 @@ fun LivePerformancePianoDrawer(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(
-                text = "$instrumentLabel • C$octave–C${octave + 2}",
-                style = MaterialTheme.typography.titleSmall,
-                color = StudioAmber,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "$instrumentLabel • C$octave–C${octave + 2}",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = StudioAmber,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "Vel: ${(lastVelocity * 100).toInt()}%",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StudioCyan
+                )
+                if (detectedChord != "--") {
+                    Text(
+                        text = "Chord: $detectedChord",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StudioEmerald
+                    )
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 StudioChipButton("OCT -", false, { onOctaveShift(-1) }, testTag = "piano_oct_down")
                 StudioChipButton("OCT +", false, { onOctaveShift(1) }, testTag = "piano_oct_up")
@@ -485,7 +508,7 @@ fun LivePerformancePianoDrawer(
             }
         }
         Spacer(Modifier.height(6.dp))
-        // Multi-touch playable keyboard surface
+        // Multi-touch playable keyboard surface with Y-axis velocity sensitivity
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -529,7 +552,8 @@ fun LivePerformancePianoDrawer(
                                     if (prev != hitMidi) {
                                         if (prev != null) triggerUp(prev)
                                         pointerToNote[pid] = hitMidi
-                                        triggerDown(hitMidi)
+                                        val touchVel = (0.25f + (pos.y / h).coerceIn(0f, 1f) * 0.75f).coerceIn(0.25f, 1f)
+                                        triggerDown(hitMidi, touchVel)
                                     }
                                 }
                             }

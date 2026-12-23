@@ -2,6 +2,7 @@ package com.example.audio
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
@@ -28,25 +29,31 @@ import kotlin.concurrent.thread
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 data class MeterReading(
     val leftPeak: Float = 0f,
-    val rightPeak: Float = 0f
+    val rightPeak: Float = 0f,
+    val rmsLeft: Float = 0f,
+    val rmsRight: Float = 0f
 )
 
-class AudioEngine(context: Context) {
+class AudioEngine(private val context: Context) {
 
     val sampleRate: Int
-    private val blockSize: Int = 512
+    @Volatile
+    var blockSize: Int = 512
+        private set
+
+    private val audioManager: AudioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private var focusRequest: AudioFocusRequest? = null
 
     init {
-        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        val sr = am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()
+        val sr = audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()
         sampleRate = if (sr != null && sr in 22050..96000) sr else 44100
     }
 
@@ -90,17 +97,35 @@ class AudioEngine(context: Context) {
     private val _masterMeter = MutableStateFlow(MeterReading())
     val masterMeter: StateFlow<MeterReading> = _masterMeter.asStateFlow()
 
+    private val _masteringMetrics = MutableStateFlow(MasteringMetrics())
+    val masteringMetrics: StateFlow<MasteringMetrics> = _masteringMetrics.asStateFlow()
+
     private val _spectrumBars = MutableStateFlow(FloatArray(48))
     val spectrumBars: StateFlow<FloatArray> = _spectrumBars.asStateFlow()
 
     private val _oscilloscope = MutableStateFlow(FloatArray(128))
     val oscilloscope: StateFlow<FloatArray> = _oscilloscope.asStateFlow()
 
+    private val _cpuLoadPercent = MutableStateFlow(0f)
+    val cpuLoadPercent: StateFlow<Float> = _cpuLoadPercent.asStateFlow()
+
+    private val _memoryMb = MutableStateFlow(0f)
+    val memoryMb: StateFlow<Float> = _memoryMb.asStateFlow()
+
+    private val _effectiveBpm = MutableStateFlow(124f)
+    val effectiveBpm: StateFlow<Float> = _effectiveBpm.asStateFlow()
+
+    @Volatile
+    private var referencePcm: FloatArray? = null
+    @Volatile
+    var isAuditioningReference: Boolean = false
+        private set
+    private var referenceCursor: Int = 0
+
     private val pendingEvents = ConcurrentLinkedQueue<() -> Unit>()
 
-    // Track scheduled active notes during sequencer/piano-roll playback so we send noteOff cleanly
     private data class ScheduledNoteOff(val trackId: String, val pitch: Int, val endBeat: Double)
-    private val activeScheduledNotes = ArrayList<ScheduledNoteOff>(64)
+    private val activeScheduledNotes = ArrayList<ScheduledNoteOff>(96)
     private var lastSequencerBeat = -1.0
     private var lastStepTriggered = -1
     private var lastMetroBeat = -1
@@ -112,21 +137,46 @@ class AudioEngine(context: Context) {
     private var fftPos = 0
     private val spectrumWork = FloatArray(48)
     private var meterUiCounter = 0
+    private var integratedLufsAccum = 0.0
+    private var integratedLufsCount = 0L
 
-    // Per-block scratch buffers
-    private val trackL = FloatArray(blockSize)
-    private val trackR = FloatArray(blockSize)
-    private val busAL = FloatArray(blockSize)
-    private val busAR = FloatArray(blockSize)
-    private val busBL = FloatArray(blockSize)
-    private val busBR = FloatArray(blockSize)
-    private val sendAL = FloatArray(blockSize)
-    private val sendAR = FloatArray(blockSize)
-    private val sendBL = FloatArray(blockSize)
-    private val sendBR = FloatArray(blockSize)
-    private val masterL = FloatArray(blockSize)
-    private val masterR = FloatArray(blockSize)
+    // Per-block scratch buffers (max supported blockSize = 2048)
+    private val maxBlock = 2048
+    private val trackL = FloatArray(maxBlock)
+    private val trackR = FloatArray(maxBlock)
+    private val busAL = FloatArray(maxBlock)
+    private val busAR = FloatArray(maxBlock)
+    private val busBL = FloatArray(maxBlock)
+    private val busBR = FloatArray(maxBlock)
+    private val sendAL = FloatArray(maxBlock)
+    private val sendAR = FloatArray(maxBlock)
+    private val sendBL = FloatArray(maxBlock)
+    private val sendBR = FloatArray(maxBlock)
+    private val masterL = FloatArray(maxBlock)
+    private val masterR = FloatArray(maxBlock)
     private val trackEnvelopes = HashMap<String, Float>()
+
+    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            pause()
+        }
+    }
+
+    fun setBufferSize(newBlockSize: Int) {
+        val clamped = when (newBlockSize) {
+            256, 512, 1024 -> newBlockSize
+            else -> 512
+        }
+        if (clamped == blockSize) return
+        val wasRunning = isRunning
+        val wasPlaying = isPlaying
+        if (wasRunning) stopEngine()
+        blockSize = clamped
+        if (wasRunning) {
+            startEngine()
+            if (wasPlaying) play()
+        }
+    }
 
     fun updateProject(project: DawProject) {
         projectSnapshot = project
@@ -136,6 +186,8 @@ class AudioEngine(context: Context) {
         audioClipCache[filePath] = pcm
         synthPool.registerSample(filePath, pcm)
     }
+
+    fun getCachedAudioPcm(filePath: String): FloatArray? = audioClipCache[filePath] ?: synthPool.getSample(filePath)
 
     fun ensureAudioClipLoaded(filePath: String) {
         if (audioClipCache.containsKey(filePath)) return
@@ -149,15 +201,56 @@ class AudioEngine(context: Context) {
         }
     }
 
+    fun loadReferenceTrack(pcm: FloatArray) {
+        referencePcm = pcm
+        referenceCursor = 0
+    }
+
+    fun setReferenceAudition(enabled: Boolean) {
+        isAuditioningReference = enabled
+        if (enabled) referenceCursor = 0
+    }
+
+    private fun requestAudioFocus() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setOnAudioFocusChangeListener(focusChangeListener)
+                .build()
+            focusRequest = req
+            audioManager.requestAudioFocus(req)
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.requestAudioFocus(focusChangeListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+            focusRequest = null
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.abandonAudioFocus(focusChangeListener)
+        }
+    }
+
     fun startEngine() {
         if (isRunning) return
+        requestAudioFocus()
         isRunning = true
 
+        val curBlock = blockSize.coerceIn(256, 1024)
         val minBuf = AudioTrack.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_OUT_STEREO,
             AudioFormat.ENCODING_PCM_FLOAT
-        ).coerceAtLeast(blockSize * 8)
+        ).coerceAtLeast(curBlock * 8)
 
         val builder = AudioTrack.Builder()
             .setAudioAttributes(
@@ -189,8 +282,10 @@ class AudioEngine(context: Context) {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
             } catch (_: Throwable) {}
 
-            val interleaved = FloatArray(blockSize * 2)
+            val interleaved = FloatArray(curBlock * 2)
+            val blockBudgetNs = (curBlock.toDouble() / sampleRate) * 1_000_000_000.0
             while (isRunning) {
+                val t0 = System.nanoTime()
                 while (true) {
                     val ev = pendingEvents.poll() ?: break
                     ev()
@@ -198,26 +293,33 @@ class AudioEngine(context: Context) {
 
                 renderMixBlock(
                     proj = projectSnapshot,
-                    frames = blockSize,
+                    frames = curBlock,
                     outL = masterL,
                     outR = masterR,
                     soloTrackIdFilter = null,
                     realTimeMode = true
                 )
 
-                // Mix live vocal monitor if enabled
                 val mon = monitorQueue.poll()
                 if (mon != null) {
-                    val count = min(blockSize, mon.size)
+                    val count = min(curBlock, mon.size)
                     for (i in 0 until count) {
                         masterL[i] = (masterL[i] + mon[i] * 0.8f).coerceIn(-1f, 1f)
                         masterR[i] = (masterR[i] + mon[i] * 0.8f).coerceIn(-1f, 1f)
                     }
                 }
 
-                for (i in 0 until blockSize) {
+                for (i in 0 until curBlock) {
                     interleaved[i * 2] = masterL[i].coerceIn(-1f, 1f)
                     interleaved[i * 2 + 1] = masterR[i].coerceIn(-1f, 1f)
+                }
+
+                val dspElapsed = System.nanoTime() - t0
+                val cpuPct = ((dspElapsed / blockBudgetNs) * 100.0).toFloat().coerceIn(0f, 100f)
+                if (meterUiCounter % 4 == 0) {
+                    _cpuLoadPercent.value = _cpuLoadPercent.value * 0.7f + cpuPct * 0.3f
+                    val rt = Runtime.getRuntime()
+                    _memoryMb.value = ((rt.totalMemory() - rt.freeMemory()) / (1024f * 1024f))
                 }
 
                 try {
@@ -243,6 +345,7 @@ class AudioEngine(context: Context) {
             audioTrack?.release()
         } catch (_: Throwable) {}
         audioTrack = null
+        abandonAudioFocus()
     }
 
     fun play() {
@@ -250,6 +353,8 @@ class AudioEngine(context: Context) {
             lastSequencerBeat = currentBeat - 0.0001
             lastStepTriggered = -1
             lastMetroBeat = -1
+            integratedLufsAccum = 0.0
+            integratedLufsCount = 0L
             isPlaying = true
         }
     }
@@ -291,20 +396,41 @@ class AudioEngine(context: Context) {
         velocity: Float = 0.85f
     ) {
         pendingEvents.add {
-            synthPool.noteOn(
-                trackId = track.id,
-                midiNote = midiNote,
-                velocity = velocity,
-                instrument = track.instrument,
-                synthConfig = track.synthConfig,
-                customSampleKey = track.customSamplePath
-            )
+            if (track.type == TrackType.LAYER && track.layerChildTrackIds.isNotEmpty()) {
+                for (cid in track.layerChildTrackIds) {
+                    val child = projectSnapshot.tracks.find { it.id == cid } ?: continue
+                    child.customSamplePath?.let { ensureAudioClipLoaded(it) }
+                    synthPool.noteOn(
+                        trackId = child.id,
+                        midiNote = midiNote,
+                        velocity = velocity,
+                        instrument = child.instrument,
+                        synthConfig = child.synthConfig,
+                        customSampleKey = child.customSamplePath
+                    )
+                }
+            } else {
+                track.customSamplePath?.let { ensureAudioClipLoaded(it) }
+                synthPool.noteOn(
+                    trackId = track.id,
+                    midiNote = midiNote,
+                    velocity = velocity,
+                    instrument = track.instrument,
+                    synthConfig = track.synthConfig,
+                    customSampleKey = track.customSamplePath
+                )
+            }
         }
     }
 
     fun triggerLiveNoteOff(trackId: String, midiNote: Int, sustainPedal: Boolean = false) {
         pendingEvents.add {
-            synthPool.noteOff(trackId, midiNote, sustainPedal)
+            val tr = projectSnapshot.tracks.find { it.id == trackId }
+            if (tr?.type == TrackType.LAYER && tr.layerChildTrackIds.isNotEmpty()) {
+                tr.layerChildTrackIds.forEach { cid -> synthPool.noteOff(cid, midiNote, sustainPedal) }
+            } else {
+                synthPool.noteOff(trackId, midiNote, sustainPedal)
+            }
         }
     }
 
@@ -331,6 +457,7 @@ class AudioEngine(context: Context) {
 
     fun triggerSamplePreview(key: String) {
         pendingEvents.add {
+            ensureAudioClipLoaded(key)
             val pcm = synthPool.getSample(key)
             if (pcm != null) {
                 synthPool.noteOn(
@@ -352,9 +479,6 @@ class AudioEngine(context: Context) {
         activeScheduledNotes.clear()
     }
 
-    /**
-     * Core stereo mix renderer used by both the real-time AudioTrack thread and offline AudioExporter.
-     */
     internal fun renderMixBlock(
         proj: DawProject,
         frames: Int,
@@ -374,9 +498,31 @@ class AudioEngine(context: Context) {
         sendBL.fill(0f, 0, frames)
         sendBR.fill(0f, 0, frames)
 
-        val beatsPerSample = (proj.bpm.coerceIn(30f, 300f) / 60.0) / sampleRate
         val blockStartBeat = currentBeat
+        val autoTempoNorm = evalAutomation(proj.automationLanes, "master", AutomationTarget.TEMPO, blockStartBeat.toFloat())
+            ?: proj.automationLanes.firstOrNull { it.enabled && it.target == AutomationTarget.TEMPO }?.let {
+                evalAutomation(listOf(it), it.targetTrackId, AutomationTarget.TEMPO, blockStartBeat.toFloat())
+            }
+        val activeBpm = (autoTempoNorm?.let { 60f + it * 140f } ?: proj.bpm).coerceIn(30f, 300f)
+        if (realTimeMode && meterUiCounter % 2 == 0) {
+            _effectiveBpm.value = activeBpm
+        }
+        val beatsPerSample = (activeBpm / 60.0) / sampleRate
         val blockEndBeat = currentBeat + beatsPerSample * frames
+
+        if (realTimeMode && isAuditioningReference) {
+            val ref = referencePcm
+            if (ref != null && ref.isNotEmpty()) {
+                for (i in 0 until frames) {
+                    val s = ref[referenceCursor % ref.size] * 0.85f
+                    outL[i] = s
+                    outR[i] = s
+                    referenceCursor = (referenceCursor + 1) % ref.size
+                }
+                updateRealtimeVisuals(outL, outR, frames, null)
+                return
+            }
+        }
 
         if (isPlaying) {
             scheduleEventsForBlock(proj, blockStartBeat, blockEndBeat)
@@ -385,7 +531,6 @@ class AudioEngine(context: Context) {
         val anySolo = proj.mixerChannels.values.any { it.solo }
         val metersMap = if (realTimeMode && meterUiCounter % 2 == 0) HashMap<String, MeterReading>() else null
 
-        // First render Drum tracks so sidechain envelopes are available for other tracks!
         val orderedTracks = proj.tracks.sortedBy { if (it.type == TrackType.DRUMS) 0 else 1 }
 
         for (track in orderedTracks) {
@@ -399,7 +544,6 @@ class AudioEngine(context: Context) {
             trackL.fill(0f, 0, frames)
             trackR.fill(0f, 0, frames)
 
-            // Evaluate automation lanes targeting this track
             val autoVol = evalAutomation(proj.automationLanes, track.id, AutomationTarget.VOLUME, blockStartBeat.toFloat())
             val autoPan = evalAutomation(proj.automationLanes, track.id, AutomationTarget.PAN, blockStartBeat.toFloat())
             val autoPitch = evalAutomation(proj.automationLanes, track.id, AutomationTarget.PITCH, blockStartBeat.toFloat())
@@ -409,17 +553,15 @@ class AudioEngine(context: Context) {
             val pitchMod = autoPitch?.let { (it - 0.5f) * 24f } ?: 0f
             val cutoffHz = autoCutoff?.let { 80f * (220f.pow(it)) }
 
-            // 1) Render synth/drum voices for this track
-            if (track.type == TrackType.DRUMS || track.type == TrackType.INSTRUMENT || track.id == "__preview__") {
+            if (track.type == TrackType.DRUMS || track.type == TrackType.INSTRUMENT || track.type == TrackType.SAMPLER || track.id == "__preview__") {
                 synthPool.renderTrack(track.id, trackL, trackR, frames, pitchMod, cutoffHz)
             }
 
-            // 2) Render audio clips on timeline if playing in Song mode (or Audio track always during play)
-            if (isPlaying && track.type == TrackType.AUDIO && track.audioClips.isNotEmpty()) {
-                renderAudioClips(track, blockStartBeat, beatsPerSample, frames, trackL, trackR, pitchMod)
+            val activeAudioClips = resolveAudioClips(proj, track)
+            if (isPlaying && track.type == TrackType.AUDIO && activeAudioClips.isNotEmpty()) {
+                renderAudioClips(activeAudioClips, blockStartBeat, beatsPerSample, frames, trackL, trackR, pitchMod, activeBpm)
             }
 
-            // Compute raw pre-fader envelope for sidechain source
             var rawPeak = 0f
             for (i in 0 until frames) {
                 val p = max(abs(trackL[i]), abs(trackR[i]))
@@ -427,7 +569,22 @@ class AudioEngine(context: Context) {
             }
             trackEnvelopes[track.id] = (trackEnvelopes[track.id] ?: 0f) * 0.4f + rawPeak * 0.6f
 
-            // 3) Process per-channel insert effects
+            // Pre-fader send option
+            if (trackAudible && mixer.preFaderSend) {
+                if (mixer.sendA > 0.01f) {
+                    for (i in 0 until frames) {
+                        sendAL[i] += trackL[i] * mixer.sendA
+                        sendAR[i] += trackR[i] * mixer.sendA
+                    }
+                }
+                if (mixer.sendB > 0.01f) {
+                    for (i in 0 until frames) {
+                        sendBL[i] += trackL[i] * mixer.sendB
+                        sendBR[i] += trackR[i] * mixer.sendB
+                    }
+                }
+            }
+
             if (mixer.effects.isNotEmpty()) {
                 val chain = dspChains.getOrPut(mixer.id) { ChannelDspChain(sampleRate.toFloat()) }
                 chain.processSlots(
@@ -440,7 +597,6 @@ class AudioEngine(context: Context) {
                 )
             }
 
-            // 4) Apply Channel Volume, Pan, Stereo Width
             val volNorm = autoVol ?: (mixer.volume / 0.85f)
             val volGain = (volNorm * volNorm).coerceIn(0f, 1.8f)
             val panVal = autoPan?.let { it * 2f - 1f } ?: mixer.pan
@@ -449,8 +605,8 @@ class AudioEngine(context: Context) {
             val gR = sin(panAngle) * 1.414f * volGain
             val width = mixer.stereoWidth.coerceIn(0f, 2f)
 
-            var peakL = 0f
-            var peakR = 0f
+            var peakL = 0f; var peakR = 0f
+            var sumSqL = 0f; var sumSqR = 0f
             for (i in 0 until frames) {
                 val mid = (trackL[i] + trackR[i]) * 0.5f
                 val side = (trackL[i] - trackR[i]) * 0.5f * width
@@ -458,20 +614,26 @@ class AudioEngine(context: Context) {
                 val sR = (mid - side) * gR
                 trackL[i] = sL
                 trackR[i] = sR
-                if (abs(sL) > peakL) peakL = abs(sL)
-                if (abs(sR) > peakR) peakR = abs(sR)
+                val aL = abs(sL); val aR = abs(sR)
+                if (aL > peakL) peakL = aL
+                if (aR > peakR) peakR = aR
+                sumSqL += sL * sL
+                sumSqR += sR * sR
             }
 
             if (metersMap != null) {
+                val rmsL = sqrt(sumSqL / frames)
+                val rmsR = sqrt(sumSqR / frames)
                 metersMap[track.id] = MeterReading(
                     leftPeak = if (trackAudible) min(1f, peakL) else 0f,
-                    rightPeak = if (trackAudible) min(1f, peakR) else 0f
+                    rightPeak = if (trackAudible) min(1f, peakR) else 0f,
+                    rmsLeft = if (trackAudible) min(1f, rmsL) else 0f,
+                    rmsRight = if (trackAudible) min(1f, rmsR) else 0f
                 )
             }
 
             if (!trackAudible) continue
 
-            // 5) Route to Bus / Master and Sends
             val destL: FloatArray
             val destR: FloatArray
             when (mixer.route) {
@@ -482,18 +644,19 @@ class AudioEngine(context: Context) {
             for (i in 0 until frames) {
                 destL[i] += trackL[i]
                 destR[i] += trackR[i]
-                if (mixer.sendA > 0.01f) {
-                    sendAL[i] += trackL[i] * mixer.sendA
-                    sendAR[i] += trackR[i] * mixer.sendA
-                }
-                if (mixer.sendB > 0.01f) {
-                    sendBL[i] += trackL[i] * mixer.sendB
-                    sendBR[i] += trackR[i] * mixer.sendB
+                if (!mixer.preFaderSend) {
+                    if (mixer.sendA > 0.01f) {
+                        sendAL[i] += trackL[i] * mixer.sendA
+                        sendAR[i] += trackR[i] * mixer.sendA
+                    }
+                    if (mixer.sendB > 0.01f) {
+                        sendBL[i] += trackL[i] * mixer.sendB
+                        sendBR[i] += trackR[i] * mixer.sendB
+                    }
                 }
             }
         }
 
-        // Also render live preview voices if any
         if (soloTrackIdFilter == null) {
             trackL.fill(0f, 0, frames)
             trackR.fill(0f, 0, frames)
@@ -504,18 +667,15 @@ class AudioEngine(context: Context) {
             }
         }
 
-        // Process Bus A, Bus B, Send A, Send B into Master
         processSubBus(proj.busAChannel, busAL, busAR, outL, outR, frames)
         processSubBus(proj.busBChannel, busBL, busBR, outL, outR, frames)
         processSubBus(proj.sendAChannel, sendAL, sendAR, outL, outR, frames)
         processSubBus(proj.sendBChannel, sendBL, sendBR, outL, outR, frames)
 
-        // Metronome click (real-time only unless requested)
         if (realTimeMode && isPlaying && proj.metronomeEnabled) {
             renderMetronome(frames, outL, outR)
         }
 
-        // Process Master Channel Insert Effects (Mastering Chain)
         val masterCh = proj.masterChannel
         if (!masterCh.muted) {
             if (masterCh.effects.isNotEmpty()) {
@@ -532,7 +692,6 @@ class AudioEngine(context: Context) {
             outR.fill(0f, 0, frames)
         }
 
-        // Advance playhead & handle looping
         if (isPlaying) {
             var nextBeat = blockEndBeat
             if (proj.loopEnabled && proj.loopEndBeat > proj.loopStartBeat) {
@@ -545,7 +704,7 @@ class AudioEngine(context: Context) {
                 val patLen = proj.patterns.find { it.id == proj.activePatternId }?.lengthBeats ?: 4f
                 if (nextBeat >= patLen) {
                     flushScheduledNotes()
-                    nextBeat = nextBeat % patLen
+                    nextBeat %= patLen
                     lastSequencerBeat = nextBeat - 0.0001
                 }
             }
@@ -556,6 +715,14 @@ class AudioEngine(context: Context) {
             updateRealtimeVisuals(outL, outR, frames, metersMap)
         }
     }
+
+    private fun resolvePlaylistClips(proj: DawProject, track: StudioTrack) =
+        proj.arrangements.find { it.id == proj.activeArrangementId }?.clipsByTrackId?.get(track.id)
+            ?: track.playlistClips
+
+    private fun resolveAudioClips(proj: DawProject, track: StudioTrack) =
+        proj.arrangements.find { it.id == proj.activeArrangementId }?.audioClipsByTrackId?.get(track.id)
+            ?: track.audioClips
 
     private fun processSubBus(
         ch: MixerChannel,
@@ -578,7 +745,6 @@ class AudioEngine(context: Context) {
     }
 
     private fun scheduleEventsForBlock(proj: DawProject, startBeat: Double, endBeat: Double) {
-        // 1) Release expired notes
         val iter = activeScheduledNotes.iterator()
         while (iter.hasNext()) {
             val n = iter.next()
@@ -588,7 +754,6 @@ class AudioEngine(context: Context) {
             }
         }
 
-        // 2) Metronome beat boundary check
         if (proj.metronomeEnabled) {
             val curBeatInt = kotlin.math.floor(startBeat).toInt()
             if (curBeatInt != lastMetroBeat) {
@@ -599,13 +764,13 @@ class AudioEngine(context: Context) {
             }
         }
 
-        // 3) Pattern mode vs Song (Playlist) mode
         if (!proj.songMode) {
             val pat = proj.patterns.find { it.id == proj.activePatternId } ?: return
             triggerPatternEvents(proj, pat, 0.0, startBeat, endBeat)
         } else {
             for (track in proj.tracks) {
-                for (clip in track.playlistClips) {
+                val clips = resolvePlaylistClips(proj, track)
+                for (clip in clips) {
                     val clipEnd = clip.startBeat + clip.durationBeats
                     if (endBeat >= clip.startBeat && startBeat < clipEnd) {
                         val pat = proj.patterns.find { it.id == clip.patternId } ?: continue
@@ -621,6 +786,52 @@ class AudioEngine(context: Context) {
         lastSequencerBeat = endBeat
     }
 
+    private fun triggerNoteWithLayerSupport(
+        proj: DawProject,
+        track: StudioTrack,
+        note: com.example.model.PianoNote,
+        nStart: Double
+    ) {
+        if (track.type == TrackType.LAYER && track.layerChildTrackIds.isNotEmpty()) {
+            for (cid in track.layerChildTrackIds) {
+                val child = proj.tracks.find { it.id == cid } ?: continue
+                child.customSamplePath?.let { ensureAudioClipLoaded(it) }
+                synthPool.noteOn(
+                    trackId = child.id,
+                    midiNote = note.pitch,
+                    velocity = note.velocity,
+                    instrument = child.instrument,
+                    synthConfig = child.synthConfig,
+                    pitchOffsetSemitones = note.pitchModSemitones,
+                    pan = note.pan,
+                    releaseRate = note.releaseRate,
+                    modWheel = note.modWheel,
+                    customSampleKey = child.customSamplePath
+                )
+                activeScheduledNotes.add(
+                    ScheduledNoteOff(child.id, note.pitch, nStart + note.durationBeats.coerceAtLeast(0.05f))
+                )
+            }
+        } else {
+            track.customSamplePath?.let { ensureAudioClipLoaded(it) }
+            synthPool.noteOn(
+                trackId = track.id,
+                midiNote = note.pitch,
+                velocity = note.velocity,
+                instrument = track.instrument,
+                synthConfig = track.synthConfig,
+                pitchOffsetSemitones = note.pitchModSemitones,
+                pan = note.pan,
+                releaseRate = note.releaseRate,
+                modWheel = note.modWheel,
+                customSampleKey = track.customSamplePath
+            )
+            activeScheduledNotes.add(
+                ScheduledNoteOff(track.id, note.pitch, nStart + note.durationBeats.coerceAtLeast(0.05f))
+            )
+        }
+    }
+
     private fun triggerPatternEvents(
         proj: DawProject,
         pat: Pattern,
@@ -628,28 +839,16 @@ class AudioEngine(context: Context) {
         startBeat: Double,
         endBeat: Double
     ) {
-        // Step Sequencer Drum Lanes
         val drumTrack = proj.tracks.find { it.type == TrackType.DRUMS }
         if (drumTrack != null) {
             triggerDrumSteps(drumTrack, pat, offsetBeat, startBeat, endBeat)
         }
-        // Piano Roll Notes per Track
         for (track in proj.tracks) {
             val notes = pat.notesByTrackId[track.id] ?: continue
             for (note in notes) {
                 val nStart = offsetBeat + note.startBeat
                 if (nStart >= startBeat && nStart < endBeat && nStart > lastSequencerBeat) {
-                    synthPool.noteOn(
-                        trackId = track.id,
-                        midiNote = note.pitch,
-                        velocity = note.velocity,
-                        instrument = track.instrument,
-                        synthConfig = track.synthConfig,
-                        customSampleKey = track.customSamplePath
-                    )
-                    activeScheduledNotes.add(
-                        ScheduledNoteOff(track.id, note.pitch, nStart + note.durationBeats.coerceAtLeast(0.05f))
-                    )
+                    triggerNoteWithLayerSupport(proj, track, note, nStart)
                 }
             }
         }
@@ -670,17 +869,7 @@ class AudioEngine(context: Context) {
         for (note in notes) {
             val nStart = offsetBeat + note.startBeat
             if (nStart >= startBeat && nStart < endBeat && nStart > lastSequencerBeat) {
-                synthPool.noteOn(
-                    trackId = track.id,
-                    midiNote = note.pitch,
-                    velocity = note.velocity,
-                    instrument = track.instrument,
-                    synthConfig = track.synthConfig,
-                    customSampleKey = track.customSamplePath
-                )
-                activeScheduledNotes.add(
-                    ScheduledNoteOff(track.id, note.pitch, nStart + note.durationBeats.coerceAtLeast(0.05f))
-                )
+                triggerNoteWithLayerSupport(proj, track, note, nStart)
             }
         }
     }
@@ -692,7 +881,7 @@ class AudioEngine(context: Context) {
         startBeat: Double,
         endBeat: Double
     ) {
-        val stepBeats = 0.25 // 16th note
+        val stepBeats = 0.25
         val swingAmount = pat.swing.coerceIn(0f, 0.75f)
         val anyLaneSolo = pat.drumLanes.any { it.solo }
 
@@ -722,18 +911,20 @@ class AudioEngine(context: Context) {
     }
 
     private fun renderAudioClips(
-        track: StudioTrack,
+        clips: List<com.example.model.AudioClip>,
         blockStartBeat: Double,
         beatsPerSample: Double,
         frames: Int,
         outL: FloatArray,
         outR: FloatArray,
-        trackPitchMod: Float
+        trackPitchMod: Float,
+        activeBpm: Float = projectSnapshot.bpm
     ) {
-        val bpm = projectSnapshot.bpm.coerceIn(30f, 300f)
+        val bpm = activeBpm.coerceIn(30f, 300f)
         val secPerBeat = 60.0 / bpm
 
-        for (clip in track.audioClips) {
+        for (clipIdx in clips.indices) {
+            val clip = clips[clipIdx]
             val clipEndBeat = clip.startBeat + clip.durationBeats
             if (blockStartBeat + beatsPerSample * frames < clip.startBeat || blockStartBeat >= clipEndBeat) continue
             ensureAudioClipLoaded(clip.filePath)
@@ -752,12 +943,16 @@ class AudioEngine(context: Context) {
                 if (beat < clip.startBeat || beat >= clipEndBeat) continue
                 val relBeat = beat - clip.startBeat
                 val relSec = relBeat * secPerBeat
-                var srcSamplePos = trimStartSamples + relSec * sampleRate * speed
+                var offsetSamples = relSec * sampleRate * speed
                 if (clip.loopEnabled) {
-                    val offsetInRegion = (srcSamplePos - trimStartSamples) % regionLenSamples
-                    srcSamplePos = trimStartSamples + offsetInRegion
-                } else if (srcSamplePos >= trimEndSamples) {
+                    offsetSamples %= regionLenSamples
+                } else if (trimStartSamples + offsetSamples >= trimEndSamples) {
                     continue
+                }
+                val srcSamplePos = if (clip.reversed) {
+                    trimEndSamples - offsetSamples
+                } else {
+                    trimStartSamples + offsetSamples
                 }
 
                 val idx0 = srcSamplePos.toInt().coerceIn(0, pcm.size - 1)
@@ -765,7 +960,6 @@ class AudioEngine(context: Context) {
                 val frac = (srcSamplePos - idx0).toFloat()
                 var s = pcm[idx0] * (1f - frac) + pcm[idx1] * frac
 
-                // Fade In / Fade Out
                 var fade = 1f
                 if (clip.fadeInBeats > 0.001f && relBeat < clip.fadeInBeats) {
                     fade *= (relBeat / clip.fadeInBeats).toFloat()
@@ -774,6 +968,25 @@ class AudioEngine(context: Context) {
                 if (clip.fadeOutBeats > 0.001f && remBeats < clip.fadeOutBeats) {
                     fade *= (remBeats / clip.fadeOutBeats).toFloat()
                 }
+
+                // Equal-power cosine crossfade when overlapping another clip on same track
+                if (clip.crossfadeBeats > 0.01f) {
+                    for (otherIdx in clips.indices) {
+                        if (otherIdx == clipIdx) continue
+                        val other = clips[otherIdx]
+                        val otherEnd = other.startBeat + other.durationBeats
+                        if (beat >= other.startBeat && beat < otherEnd) {
+                            if (clip.startBeat >= other.startBeat && relBeat < clip.crossfadeBeats) {
+                                val t = (relBeat / clip.crossfadeBeats).toFloat().coerceIn(0f, 1f)
+                                fade *= sin(t * PI.toFloat() * 0.5f)
+                            } else if (clipEndBeat <= otherEnd && remBeats < clip.crossfadeBeats) {
+                                val t = (remBeats / clip.crossfadeBeats).toFloat().coerceIn(0f, 1f)
+                                fade *= sin(t * PI.toFloat() * 0.5f)
+                            }
+                        }
+                    }
+                }
+
                 s *= clip.gain * fade.coerceIn(0f, 1f)
                 outL[i] += s
                 outR[i] += s
@@ -837,13 +1050,41 @@ class AudioEngine(context: Context) {
             _activeStep.value = if (isPlaying) activeStepIndex else -1
             if (metersMap != null) _channelMeters.value = metersMap
 
-            var pL = 0f
-            var pR = 0f
+            var pL = 0f; var pR = 0f
+            var sqL = 0.0; var sqR = 0.0
+            var dot = 0.0
             for (i in 0 until frames) {
-                if (abs(outL[i]) > pL) pL = abs(outL[i])
-                if (abs(outR[i]) > pR) pR = abs(outR[i])
+                val l = outL[i]; val r = outR[i]
+                if (abs(l) > pL) pL = abs(l)
+                if (abs(r) > pR) pR = abs(r)
+                sqL += l * l
+                sqR += r * r
+                dot += l * r
             }
-            _masterMeter.value = MeterReading(min(1f, pL), min(1f, pR))
+            val rmsL = sqrt(sqL / frames).toFloat()
+            val rmsR = sqrt(sqR / frames).toFloat()
+            val rmsMono = sqrt((sqL + sqR) / (2.0 * frames)).toFloat()
+            _masterMeter.value = MeterReading(min(1f, pL), min(1f, pR), min(1f, rmsL), min(1f, rmsR))
+
+            val truePeakDb = linToDb(max(1e-6f, max(pL, pR)))
+            val rmsDb = linToDb(max(1e-6f, rmsMono))
+            val lufsShort = (rmsDb - 0.691f).coerceIn(-60f, 0f)
+            if (rmsMono > 1e-4f) {
+                integratedLufsAccum += (sqL + sqR) / (2.0 * frames)
+                integratedLufsCount++
+            }
+            val lufsInt = if (integratedLufsCount > 0) {
+                (linToDb(sqrt(integratedLufsAccum / integratedLufsCount).toFloat()) - 0.691f).coerceIn(-60f, 0f)
+            } else -60f
+            val denom = sqrt(sqL * sqR)
+            val corr = if (denom > 1e-9) (dot / denom).toFloat().coerceIn(-1f, 1f) else 1f
+            _masteringMetrics.value = MasteringMetrics(
+                truePeakDb = truePeakDb,
+                rmsDb = rmsDb,
+                lufsShortTerm = lufsShort,
+                lufsIntegrated = lufsInt,
+                phaseCorrelation = corr
+            )
 
             SpectrumAnalyzer.computeBands(fftAccum, spectrumWork)
             _spectrumBars.value = spectrumWork.copyOf()

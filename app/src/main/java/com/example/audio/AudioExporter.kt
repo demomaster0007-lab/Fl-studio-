@@ -3,6 +3,7 @@ package com.example.audio
 import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.net.Uri
@@ -10,14 +11,17 @@ import com.example.model.DawProject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.sqrt
 
 enum class ExportFormat(val label: String, val ext: String, val mime: String) {
     WAV("WAV Lossless", "wav", "audio/wav"),
+    FLAC("FLAC Lossless", "flac", "audio/flac"),
     M4A_AAC("AAC / M4A Studio", "m4a", "audio/mp4")
 }
 
@@ -30,13 +34,21 @@ enum class ExportScope(val label: String) {
 data class ExportConfig(
     val format: ExportFormat = ExportFormat.WAV,
     val scope: ExportScope = ExportScope.FULL_SONG,
-    val sampleRate: Int = 44100,
+    val sampleRate: Int = 44100, // 44100, 48000, 88200, 96000
     val bitDepth: Int = 16, // 16, 24, 32 (float) for WAV
     val stereo: Boolean = true,
+    val normalizeToTargetLufs: Boolean = false,
     val selectedTrackId: String? = null
 )
 
 object AudioExporter {
+
+    fun isFlacEncoderSupported(): Boolean {
+        val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+        return list.codecInfos.any { info ->
+            info.isEncoder && info.supportedTypes.any { it.equals("audio/flac", ignoreCase = true) }
+        }
+    }
 
     suspend fun exportProjectAudio(
         context: Context,
@@ -47,7 +59,6 @@ object AudioExporter {
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val offlineEngine = AudioEngine(context)
-            // Ensure audio clips are preloaded
             project.tracks.forEach { t ->
                 t.customSamplePath?.let { offlineEngine.ensureAudioClipLoaded(it) }
                 t.audioClips.forEach { offlineEngine.ensureAudioClipLoaded(it.filePath) }
@@ -103,10 +114,13 @@ object AudioExporter {
                 System.arraycopy(tmpL, 0, renderedL, offset, n)
                 System.arraycopy(tmpR, 0, renderedR, offset, n)
                 offset += n
-                onProgress((offset.toFloat() / totalFrames) * 0.75f)
+                onProgress((offset.toFloat() / totalFrames) * 0.72f)
             }
 
-            // Resample if target sampleRate differs from engine sampleRate
+            if (config.normalizeToTargetLufs) {
+                applyLoudnessNormalize(renderedL, renderedR, project.targetLufs)
+            }
+
             val finalL = if (config.sampleRate != renderSr) {
                 AudioCodecUtil.resampleLinear(renderedL, renderSr, config.sampleRate)
             } else renderedL
@@ -122,10 +136,22 @@ object AudioExporter {
                     onProgress(1f)
                     "Exported ${config.bitDepth}-bit WAV (${config.sampleRate} Hz)"
                 }
+                ExportFormat.FLAC -> {
+                    if (!isFlacEncoderSupported()) {
+                        error("This Android device does not expose a native FLAC MediaCodec encoder. Use WAV 24-bit Lossless instead.")
+                    }
+                    context.contentResolver.openOutputStream(outputUri)?.use { out ->
+                        encodeFlacStream(out, finalL, finalR, config.sampleRate, config.stereo) { p ->
+                            onProgress(0.72f + p * 0.28f)
+                        }
+                    } ?: error("Cannot open destination URI for FLAC export")
+                    onProgress(1f)
+                    "Exported FLAC Lossless (${config.sampleRate} Hz)"
+                }
                 ExportFormat.M4A_AAC -> {
                     val tempFile = File(context.cacheDir, "export_${System.currentTimeMillis()}.m4a")
                     encodeAacM4a(tempFile, finalL, finalR, config.sampleRate, config.stereo) { p ->
-                        onProgress(0.75f + p * 0.25f)
+                        onProgress(0.72f + p * 0.28f)
                     }
                     context.contentResolver.openOutputStream(outputUri)?.use { out ->
                         tempFile.inputStream().use { it.copyTo(out) }
@@ -135,6 +161,25 @@ object AudioExporter {
                     "Exported Studio AAC/M4A (${config.sampleRate} Hz)"
                 }
             }
+        }
+    }
+
+    private fun applyLoudnessNormalize(left: FloatArray, right: FloatArray, targetLufs: Float) {
+        var sq = 0.0
+        var peak = 0f
+        for (i in left.indices) {
+            val l = left[i]; val r = right[i]
+            sq += (l * l + r * r) * 0.5
+            peak = max(peak, max(abs(l), abs(r)))
+        }
+        val rms = sqrt(sq / max(1, left.size)).toFloat()
+        if (rms < 1e-5f || peak < 1e-5f) return
+        val currentLufs = linToDb(rms) - 0.691f
+        val neededGainDb = (targetLufs - currentLufs).coerceIn(-12f, 18f)
+        val gainLin = min(10f.pow(neededGainDb / 20f), 0.98f / peak)
+        for (i in left.indices) {
+            left[i] = (left[i] * gainLin).coerceIn(-0.99f, 0.99f)
+            right[i] = (right[i] * gainLin).coerceIn(-0.99f, 0.99f)
         }
     }
 
@@ -164,7 +209,7 @@ object AudioExporter {
             24 -> 3
             else -> 2
         }
-        val audioFormat = if (bitDepth == 32) 3 else 1 // 3 = IEEE Float
+        val audioFormat = if (bitDepth == 32) 3 else 1
         val frameCount = left.size
         val dataSize = frameCount * channels * bytesPerSample
 
@@ -218,6 +263,81 @@ object AudioExporter {
                 bb.put(((v shr 16) and 0xFF).toByte())
             }
             else -> bb.putShort((sample * 32767f).toInt().coerceIn(-32768, 32767).toShort())
+        }
+    }
+
+    private fun encodeFlacStream(
+        out: java.io.OutputStream,
+        left: FloatArray,
+        right: FloatArray,
+        sampleRate: Int,
+        stereo: Boolean,
+        onProgress: (Float) -> Unit
+    ) {
+        val channels = if (stereo) 2 else 1
+        val format = MediaFormat.createAudioFormat("audio/flac", sampleRate, channels).apply {
+            setInteger(MediaFormat.KEY_FLAC_COMPRESSION_LEVEL, 5)
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+        }
+        val codec = MediaCodec.createEncoderByType("audio/flac")
+        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        codec.start()
+
+        val totalSamples = left.size
+        var cursor = 0
+        var inputDone = false
+        var outputDone = false
+        val info = MediaCodec.BufferInfo()
+
+        try {
+            while (!outputDone) {
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(10_000)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)!!
+                        inBuf.clear()
+                        if (cursor >= totalSamples) {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            val maxFrames = inBuf.remaining() / (2 * channels)
+                            val n = min(maxFrames, totalSamples - cursor)
+                            inBuf.order(ByteOrder.LITTLE_ENDIAN)
+                            for (i in 0 until n) {
+                                val sL = left[cursor + i].coerceIn(-1f, 1f)
+                                val sR = right[cursor + i].coerceIn(-1f, 1f)
+                                if (stereo) {
+                                    inBuf.putShort((sL * 32767f).toInt().toShort())
+                                    inBuf.putShort((sR * 32767f).toInt().toShort())
+                                } else {
+                                    inBuf.putShort((0.5f * (sL + sR) * 32767f).toInt().toShort())
+                                }
+                            }
+                            val ptsUs = (cursor.toLong() * 1_000_000L) / sampleRate
+                            codec.queueInputBuffer(inIdx, 0, n * 2 * channels, ptsUs, 0)
+                            cursor += n
+                            onProgress(cursor.toFloat() / totalSamples)
+                        }
+                    }
+                }
+                val outIdx = codec.dequeueOutputBuffer(info, 10_000)
+                if (outIdx >= 0) {
+                    if (info.size > 0) {
+                        val outBuf = codec.getOutputBuffer(outIdx)!!
+                        outBuf.position(info.offset)
+                        outBuf.limit(info.offset + info.size)
+                        val chunk = ByteArray(info.size)
+                        outBuf.get(chunk)
+                        out.write(chunk)
+                    }
+                    codec.releaseOutputBuffer(outIdx, false)
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true
+                }
+            }
+            out.flush()
+        } finally {
+            codec.stop()
+            codec.release()
         }
     }
 

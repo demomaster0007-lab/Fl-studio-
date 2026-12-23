@@ -35,6 +35,15 @@ enum class InstrumentType(
     SOUND_EFFECTS("Sound Effects", InstrumentCategory.DRUMS_FX, 4)
 }
 
+enum class SynthEngineMode(val label: String) {
+    SUBTRACTIVE("Subtractive"),
+    THREE_X_OSC("3x Osc"),
+    WAVETABLE("Wavetable"),
+    FM_SYNTH("FM Synth"),
+    ADDITIVE("Additive"),
+    GRANULAR("Granular")
+}
+
 enum class SynthWaveform(val label: String) {
     SINE("Sine"),
     TRIANGLE("Triangle"),
@@ -53,16 +62,42 @@ enum class SynthFilterType(val label: String) {
 enum class LfoTarget(val label: String) {
     FILTER_CUTOFF("Cutoff"),
     PITCH("Pitch"),
-    AMP("Amp")
+    AMP("Amp"),
+    WAVETABLE_POS("WT Pos")
 }
+
+enum class ModSource(val label: String) {
+    LFO("LFO"),
+    AMP_ENV("Env"),
+    VELOCITY("Vel")
+}
+
+enum class ModDestination(val label: String) {
+    CUTOFF("Cutoff"),
+    PITCH("Pitch"),
+    FM_INDEX("FM Amt"),
+    WT_POS("WT Pos"),
+    PAN("Pan")
+}
+
+@JsonClass(generateAdapter = true)
+data class ModMatrixSlot(
+    val source: ModSource = ModSource.LFO,
+    val destination: ModDestination = ModDestination.CUTOFF,
+    val amount: Float = 0f // -1..1
+)
 
 @JsonClass(generateAdapter = true)
 data class SynthConfig(
     val presetName: String = "Init Studio Lead",
+    val engineMode: SynthEngineMode = SynthEngineMode.SUBTRACTIVE,
     val osc1Waveform: SynthWaveform = SynthWaveform.SAW,
     val osc2Waveform: SynthWaveform = SynthWaveform.SQUARE,
     val osc2Mix: Float = 0.35f,
     val osc2Octave: Int = 0,
+    val osc3Waveform: SynthWaveform = SynthWaveform.TRIANGLE,
+    val osc3Mix: Float = 0.2f,
+    val osc3Semitones: Int = -12,
     val unisonVoices: Int = 3,
     val detuneCents: Float = 14f,
     val attackSec: Float = 0.015f,
@@ -77,6 +112,19 @@ data class SynthConfig(
     val lfoDepth: Float = 0.0f,
     val lfoTarget: LfoTarget = LfoTarget.FILTER_CUTOFF,
     val glideSec: Float = 0.0f,
+    val portamentoEnabled: Boolean = false,
+    // Wavetable / FM / Additive / Granular params
+    val wavetablePos: Float = 0.25f,
+    val fmRatio: Float = 2.0f,
+    val fmIndex: Float = 1.8f,
+    val additiveTilt: Float = 0.5f,
+    val grainSizeMs: Float = 45f,
+    val grainScatter: Float = 0.25f,
+    val modMatrix: List<ModMatrixSlot> = listOf(
+        ModMatrixSlot(ModSource.LFO, ModDestination.CUTOFF, 0f),
+        ModMatrixSlot(ModSource.AMP_ENV, ModDestination.WT_POS, 0.2f),
+        ModMatrixSlot(ModSource.VELOCITY, ModDestination.CUTOFF, 0.25f)
+    ),
     val layerInstrument: InstrumentType? = null,
     val layerMix: Float = 0.35f
 )
@@ -126,7 +174,12 @@ data class PianoNote(
     val pitch: Int, // MIDI 21..108
     val startBeat: Float,
     val durationBeats: Float,
-    val velocity: Float = 0.85f
+    val velocity: Float = 0.85f,
+    val pan: Float = 0f, // -1..1
+    val pitchModSemitones: Float = 0f, // -12..12 fine/slide pitch
+    val releaseRate: Float = 0.5f, // 0..1
+    val modWheel: Float = 0f, // 0..1
+    val colorGroup: Int = 0 // 0..3 custom note color / MIDI ch
 )
 
 @JsonClass(generateAdapter = true)
@@ -153,6 +206,13 @@ fun defaultDrumLanes(stepCount: Int = 16): List<DrumLane> = listOf(
 )
 
 @JsonClass(generateAdapter = true)
+data class AudioMarker(
+    val id: String = UUID.randomUUID().toString(),
+    val label: String,
+    val timeSec: Float
+)
+
+@JsonClass(generateAdapter = true)
 data class AudioClip(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
@@ -169,7 +229,11 @@ data class AudioClip(
     val pitchSemitones: Float = 0f,
     val timeStretchRatio: Float = 1.0f, // 0.5..2.0
     val noiseReduction: Float = 0f,
-    val waveformPeaks: List<Float> = emptyList()
+    val reversed: Boolean = false,
+    val crossfadeBeats: Float = 0.25f,
+    val takeNumber: Int = 1,
+    val waveformPeaks: List<Float> = emptyList(),
+    val markers: List<AudioMarker> = emptyList()
 )
 
 @JsonClass(generateAdapter = true)
@@ -185,7 +249,9 @@ enum class AutomationTarget(val label: String, val unit: String) {
     PAN("Pan", "L/R"),
     PITCH("Pitch", "st"),
     FILTER_CUTOFF("Filter Cutoff", "Hz"),
-    FX_MIX("FX Wet Mix", "%")
+    FX_MIX("FX Wet Mix", "%"),
+    PLUGIN_PARAM("Plugin Macro", "%"),
+    TEMPO("Tempo (BPM)", "BPM")
 }
 
 @JsonClass(generateAdapter = true)
@@ -209,21 +275,28 @@ data class AutomationLane(
 )
 
 enum class EffectType(val displayName: String, val category: String) {
-    PARAMETRIC_EQ("Parametric EQ", "EQ"),
+    PARAMETRIC_EQ("Fruity Parametric EQ", "EQ"),
     GRAPHIC_EQ("8-Band Graphic EQ", "EQ"),
     COMPRESSOR("Compressor / Sidechain", "Dynamics"),
+    MULTIBAND_COMPRESSOR("Multiband Compressor", "Dynamics"),
     LIMITER("Mastering Limiter", "Dynamics"),
-    REVERB("Studio Reverb", "Space"),
+    REVERB("Studio Reverb 2", "Space"),
+    CONVOLUTION_REVERB("Convolution Reverb", "Space"),
     DELAY("Stereo Echo / Delay", "Space"),
     CHORUS("Analog Chorus", "Modulation"),
     FLANGER("Jet Flanger", "Modulation"),
     PHASER("4-Stage Phaser", "Modulation"),
-    DISTORTION("Tube Saturation / Dist", "Drive"),
-    FILTER("Resonant Filter", "Filter"),
+    DISTORTION("Tube Distortion", "Drive"),
+    TAPE_SIMULATION("Tape Saturation Sim", "Analog"),
+    ANALOG_SIMULATION("Console Analog Sim", "Analog"),
+    FILTER("Resonant SVF Filter", "Filter"),
     STEREO_ENHANCER("Stereo Enhancer", "Imaging"),
     NOISE_GATE("Vocal Noise Gate", "Dynamics"),
+    TRANSIENT_SHAPER("Transient Shaper", "Dynamics"),
+    DE_ESSER("Vocal De-Esser", "Vocal"),
     AUTO_PAN("Auto-Pan", "Modulation"),
-    PITCH_CORRECTION("Pitch Correction", "Vocal")
+    PITCH_CORRECTION("Pitch Correction", "Vocal"),
+    FREQUENCY_SHIFTER("Frequency Shifter", "Modulation")
 }
 
 @JsonClass(generateAdapter = true)
@@ -233,6 +306,8 @@ data class EffectSlot(
     val enabled: Boolean = true,
     val mix: Float = 1.0f, // 0..1
     val params: Map<String, Float> = defaultParamsForEffect(type),
+    val abSlotBParams: Map<String, Float>? = null,
+    val usingSlotB: Boolean = false,
     val sidechainSourceTrackId: String? = null
 )
 
@@ -251,18 +326,28 @@ fun defaultParamsForEffect(type: EffectType): Map<String, Float> = when (type) {
         "thresholdDb" to -16f, "ratio" to 4f, "attackMs" to 10f,
         "releaseMs" to 120f, "makeupDb" to 2f, "sidechainAmount" to 0f
     )
+    EffectType.MULTIBAND_COMPRESSOR -> mapOf(
+        "lowThresh" to -18f, "midThresh" to -16f, "highThresh" to -18f,
+        "lowGain" to 1.0f, "midGain" to 1.0f, "highGain" to 1.0f
+    )
     EffectType.LIMITER -> mapOf("ceilingDb" to -0.3f, "driveDb" to 2f)
     EffectType.REVERB -> mapOf("roomSize" to 0.55f, "damping" to 0.45f, "preDelayMs" to 18f)
+    EffectType.CONVOLUTION_REVERB -> mapOf("irType" to 0f, "decay" to 0.65f, "tone" to 0.6f)
     EffectType.DELAY -> mapOf("timeMs" to 375f, "feedback" to 0.4f, "highCutHz" to 5500f, "pingPong" to 1f)
     EffectType.CHORUS -> mapOf("rateHz" to 1.2f, "depth" to 0.5f)
     EffectType.FLANGER -> mapOf("rateHz" to 0.45f, "depth" to 0.6f, "feedback" to 0.45f)
     EffectType.PHASER -> mapOf("rateHz" to 0.6f, "depth" to 0.7f, "feedback" to 0.4f)
     EffectType.DISTORTION -> mapOf("drive" to 0.35f, "tone" to 0.65f, "mode" to 0f)
+    EffectType.TAPE_SIMULATION -> mapOf("saturation" to 0.4f, "flutter" to 0.2f, "warmth" to 0.5f)
+    EffectType.ANALOG_SIMULATION -> mapOf("drive" to 0.3f, "crosstalk" to 0.2f, "hiss" to 0.05f)
     EffectType.FILTER -> mapOf("cutoffHz" to 3500f, "resonance" to 0.3f, "mode" to 0f)
     EffectType.STEREO_ENHANCER -> mapOf("width" to 1.35f, "haasMs" to 4f)
     EffectType.NOISE_GATE -> mapOf("thresholdDb" to -42f, "attackMs" to 4f, "releaseMs" to 90f)
+    EffectType.TRANSIENT_SHAPER -> mapOf("attack" to 0.35f, "sustain" to 0.0f)
+    EffectType.DE_ESSER -> mapOf("freqHz" to 6500f, "thresholdDb" to -24f, "reduction" to 0.6f)
     EffectType.AUTO_PAN -> mapOf("rateHz" to 1.5f, "depth" to 0.7f)
     EffectType.PITCH_CORRECTION -> mapOf("retuneSpeed" to 0.75f, "rootNote" to 0f, "scale" to 0f)
+    EffectType.FREQUENCY_SHIFTER -> mapOf("shiftHz" to 12f)
 }
 
 enum class BusRoute(val label: String) {
@@ -275,20 +360,25 @@ enum class BusRoute(val label: String) {
 data class MixerChannel(
     val id: String,
     val name: String,
-    val volume: Float = 0.82f, // 0..1.25 (1.0 = +0dB? Let's map 0.8 = 0dB, 1.0 = +3dB)
-    val pan: Float = 0f, // -1..1
-    val stereoWidth: Float = 1.0f, // 0..2
+    val insertNumber: Int = 1,
+    val volume: Float = 0.82f,
+    val pan: Float = 0f,
+    val stereoWidth: Float = 1.0f,
     val muted: Boolean = false,
     val solo: Boolean = false,
-    val sendA: Float = 0f, // Reverb Send
-    val sendB: Float = 0f, // Delay Send
+    val preFaderSend: Boolean = false,
+    val sendA: Float = 0f,
+    val sendB: Float = 0f,
     val route: BusRoute = BusRoute.MASTER,
+    val groupTag: String = "Main",
     val effects: List<EffectSlot> = emptyList()
 )
 
 enum class TrackType(val label: String) {
     DRUMS("Drum Rack"),
     INSTRUMENT("Instrument"),
+    SAMPLER("Sampler"),
+    LAYER("Layer"),
     AUDIO("Audio / Vocal")
 }
 
@@ -305,7 +395,9 @@ data class StudioTrack(
     val mixerChannelId: String = id,
     val playlistClips: List<PlaylistClip> = emptyList(),
     val audioClips: List<AudioClip> = emptyList(),
-    val customSamplePath: String? = null
+    val customSamplePath: String? = null,
+    val layerChildTrackIds: List<String> = emptyList(),
+    val midiChannel: Int = 0
 )
 
 @JsonClass(generateAdapter = true)
@@ -314,6 +406,15 @@ data class SongMarker(
     val name: String,
     val beat: Float,
     val colorIndex: Int = 0
+)
+
+@JsonClass(generateAdapter = true)
+data class ArrangementSection(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String = "Arrangement 1",
+    val clipsByTrackId: Map<String, List<PlaylistClip>> = emptyMap(),
+    val audioClipsByTrackId: Map<String, List<AudioClip>> = emptyMap(),
+    val markers: List<SongMarker> = emptyList()
 )
 
 enum class MusicalScale(val displayName: String, val intervals: Set<Int>) {
@@ -348,10 +449,17 @@ enum class ArpMode(val displayName: String) {
 data class MidiMapping(
     val id: String = UUID.randomUUID().toString(),
     val ccNumber: Int,
-    val channel: Int = -1, // -1 any
+    val channel: Int = -1,
     val targetLabel: String,
     val trackId: String,
-    val paramType: String // "VOLUME", "PAN", "CUTOFF", "RESONANCE", "SEND_A"
+    val paramType: String
+)
+
+@JsonClass(generateAdapter = true)
+data class ProjectVersionSnapshot(
+    val id: String = UUID.randomUUID().toString(),
+    val label: String,
+    val savedAtMillis: Long = System.currentTimeMillis()
 )
 
 @JsonClass(generateAdapter = true)
@@ -364,9 +472,14 @@ data class DawProject(
     val loopEnabled: Boolean = true,
     val loopStartBeat: Float = 0f,
     val loopEndBeat: Float = 16f,
+    val punchInEnabled: Boolean = false,
+    val punchInBeat: Float = 0f,
+    val punchOutBeat: Float = 8f,
     val metronomeEnabled: Boolean = false,
-    val songMode: Boolean = false, // false = Pattern mode, true = Playlist Song mode
+    val songMode: Boolean = false,
     val activePatternId: String = "",
+    val activeArrangementId: String = "arr_1",
+    val arrangements: List<ArrangementSection> = listOf(ArrangementSection(id = "arr_1", name = "Main Arrangement")),
     val tracks: List<StudioTrack> = emptyList(),
     val patterns: List<Pattern> = emptyList(),
     val automationLanes: List<AutomationLane> = emptyList(),
@@ -375,9 +488,11 @@ data class DawProject(
     val masterChannel: MixerChannel = MixerChannel(
         id = "master",
         name = "Master",
+        insertNumber = 0,
         volume = 0.85f,
         effects = listOf(
             EffectSlot(type = EffectType.PARAMETRIC_EQ, enabled = true),
+            EffectSlot(type = EffectType.MULTIBAND_COMPRESSOR, enabled = true),
             EffectSlot(type = EffectType.LIMITER, enabled = true)
         )
     ),
@@ -396,6 +511,7 @@ data class DawProject(
     val busAChannel: MixerChannel = MixerChannel(id = "bus_a", name = "Drum Bus", volume = 0.85f),
     val busBChannel: MixerChannel = MixerChannel(id = "bus_b", name = "Vocal Bus", volume = 0.85f),
     val midiMappings: List<MidiMapping> = emptyList(),
+    val targetLufs: Float = -14f,
     val updatedAtMillis: Long = System.currentTimeMillis()
 )
 
@@ -405,8 +521,11 @@ data class SampleLibraryItem(
     val name: String,
     val category: String,
     val bpm: Float? = null,
-    val filePath: String? = null, // null = built-in synthesized PCM sample
-    val builtInKey: String? = null
+    val keySignature: String? = null,
+    val filePath: String? = null,
+    val builtInKey: String? = null,
+    val tags: List<String> = emptyList(),
+    val isFavorite: Boolean = false
 )
 
 @JsonClass(generateAdapter = true)

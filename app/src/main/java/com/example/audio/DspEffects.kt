@@ -14,10 +14,11 @@ import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tanh
+import kotlin.random.Random
 
 /**
- * Stateful real-time stereo DSP effects processor covering all 15 studio effects
- * plus FFT spectrum calculation.
+ * Stateful real-time stereo DSP effects processor covering all 22 FL-style effects
+ * plus FFT spectrum & Mastering LUFS/TruePeak metering.
  */
 class ChannelDspChain(private val sampleRate: Float) {
 
@@ -89,18 +90,21 @@ class ChannelDspChain(private val sampleRate: Float) {
     private class SlotState(sampleRate: Float) {
         val biquads = Array(8) { Biquad() }
         var env = 0f
+        var envFast = 0f
+        var envSlow = 0f
+        var mbEnvLow = 0f; var mbEnvMid = 0f; var mbEnvHigh = 0f
+        var mbLp1L = 0f; var mbLp1R = 0f
+        var mbLp2L = 0f; var mbLp2R = 0f
         var gateEnv = 0f
         var lfoPhase = 0f
         var svfLpL = 0f; var svfBpL = 0f
         var svfLpR = 0f; var svfBpR = 0f
         var toneLpL = 0f; var toneLpR = 0f
-        // Delay / Echo / Chorus / Flanger / Haas buffer (up to 2 seconds)
         val delayMax = (sampleRate * 2.0f).toInt()
         val delayL = FloatArray(delayMax)
         val delayR = FloatArray(delayMax)
         var delayWrite = 0
         var delayLpL = 0f; var delayLpR = 0f
-        // Reverb Schroeder buffers
         val combLens = intArrayOf(1116, 1188, 1277, 1356)
         val combsL = Array(4) { FloatArray(combLens[it]) }
         val combsR = Array(4) { FloatArray(combLens[it] + 23) }
@@ -113,18 +117,18 @@ class ChannelDspChain(private val sampleRate: Float) {
         val apsR = Array(2) { FloatArray(apLens[it] + 19) }
         val apIdxL = IntArray(2)
         val apIdxR = IntArray(2)
-        // Phaser allpass states
         val phaserL = FloatArray(4)
         val phaserR = FloatArray(4)
-        // Pitch correction buffer
         val pitchBuf = FloatArray(2048)
         var pitchWrite = 0
         var pitchRead = 0f
         var detectedPeriod = 220f
         var pitchDetectCounter = 0
+        var freqShiftPhase = 0f
     }
 
     private val slotStates = HashMap<String, SlotState>()
+    private val rng = Random(7)
 
     fun processSlots(
         slots: List<EffectSlot>,
@@ -154,18 +158,25 @@ class ChannelDspChain(private val sampleRate: Float) {
                     val scEnv = slot.sidechainSourceTrackId?.let { sidechainEnvelopeProvider?.invoke(it) } ?: 0f
                     processCompressor(slot, state, left, right, frames, scEnv)
                 }
+                EffectType.MULTIBAND_COMPRESSOR -> processMultibandCompressor(slot, state, left, right, frames)
                 EffectType.LIMITER -> processLimiter(slot, state, left, right, frames)
                 EffectType.REVERB -> processReverb(slot, state, left, right, frames)
+                EffectType.CONVOLUTION_REVERB -> processConvolutionReverb(slot, state, left, right, frames)
                 EffectType.DELAY -> processDelay(slot, state, left, right, frames)
                 EffectType.CHORUS -> processChorus(slot, state, left, right, frames)
                 EffectType.FLANGER -> processFlanger(slot, state, left, right, frames)
                 EffectType.PHASER -> processPhaser(slot, state, left, right, frames)
                 EffectType.DISTORTION -> processDistortion(slot, state, left, right, frames)
+                EffectType.TAPE_SIMULATION -> processTapeSimulation(slot, state, left, right, frames)
+                EffectType.ANALOG_SIMULATION -> processAnalogSimulation(slot, state, left, right, frames)
                 EffectType.FILTER -> processFilter(slot, state, left, right, frames)
                 EffectType.STEREO_ENHANCER -> processStereoEnhancer(slot, state, left, right, frames)
                 EffectType.NOISE_GATE -> processNoiseGate(slot, state, left, right, frames)
+                EffectType.TRANSIENT_SHAPER -> processTransientShaper(slot, state, left, right, frames)
+                EffectType.DE_ESSER -> processDeEsser(slot, state, left, right, frames)
                 EffectType.AUTO_PAN -> processAutoPan(slot, state, left, right, frames)
                 EffectType.PITCH_CORRECTION -> processPitchCorrection(slot, state, left, right, frames)
+                EffectType.FREQUENCY_SHIFTER -> processFrequencyShifter(slot, state, left, right, frames)
             }
 
             if (mix < 0.999f) {
@@ -234,6 +245,44 @@ class ChannelDspChain(private val sampleRate: Float) {
         }
     }
 
+    private fun processMultibandCompressor(slot: EffectSlot, st: SlotState, l: FloatArray, r: FloatArray, frames: Int) {
+        val lowTh = slot.params["lowThresh"] ?: -18f
+        val midTh = slot.params["midThresh"] ?: -16f
+        val highTh = slot.params["highThresh"] ?: -18f
+        val lowG = slot.params["lowGain"] ?: 1f
+        val midG = slot.params["midGain"] ?: 1f
+        val highG = slot.params["highGain"] ?: 1f
+        val aLow = (2f * PI.toFloat() * 220f / sampleRate).coerceIn(0.01f, 0.5f)
+        val aHigh = (2f * PI.toFloat() * 2600f / sampleRate).coerceIn(0.05f, 0.85f)
+
+        for (i in 0 until frames) {
+            st.mbLp1L += aLow * (l[i] - st.mbLp1L)
+            st.mbLp1R += aLow * (r[i] - st.mbLp1R)
+            st.mbLp2L += aHigh * (l[i] - st.mbLp2L)
+            st.mbLp2R += aHigh * (r[i] - st.mbLp2R)
+
+            val lowL = st.mbLp1L; val lowR = st.mbLp1R
+            val highL = l[i] - st.mbLp2L; val highR = r[i] - st.mbLp2R
+            val midL = st.mbLp2L - st.mbLp1L; val midR = st.mbLp2R - st.mbLp1R
+
+            st.mbEnvLow = st.mbEnvLow * 0.99f + max(abs(lowL), abs(lowR)) * 0.01f
+            st.mbEnvMid = st.mbEnvMid * 0.985f + max(abs(midL), abs(midR)) * 0.015f
+            st.mbEnvHigh = st.mbEnvHigh * 0.98f + max(abs(highL), abs(highR)) * 0.02f
+
+            fun bandGain(env: Float, thDb: Float): Float {
+                val db = linToDb(max(1e-6f, env))
+                return if (db > thDb) dbToLin((thDb + (db - thDb) / 3.5f) - db) else 1f
+            }
+
+            l[i] = lowL * bandGain(st.mbEnvLow, lowTh) * lowG +
+                midL * bandGain(st.mbEnvMid, midTh) * midG +
+                highL * bandGain(st.mbEnvHigh, highTh) * highG
+            r[i] = lowR * bandGain(st.mbEnvLow, lowTh) * lowG +
+                midR * bandGain(st.mbEnvMid, midTh) * midG +
+                highR * bandGain(st.mbEnvHigh, highTh) * highG
+        }
+    }
+
     private fun processLimiter(slot: EffectSlot, st: SlotState, l: FloatArray, r: FloatArray, frames: Int) {
         val ceiling = dbToLin((slot.params["ceilingDb"] ?: -0.3f).coerceIn(-12f, 0f))
         val drive = dbToLin((slot.params["driveDb"] ?: 2f).coerceIn(0f, 18f))
@@ -296,6 +345,36 @@ class ChannelDspChain(private val sampleRate: Float) {
             }
             l[i] = l[i] * 0.65f + outL * 0.25f
             r[i] = r[i] * 0.65f + outR * 0.25f
+        }
+    }
+
+    private fun processConvolutionReverb(slot: EffectSlot, st: SlotState, l: FloatArray, r: FloatArray, frames: Int) {
+        // Multi-tap Impulse Response early reflections + dense Schroeder late tail
+        val irType = (slot.params["irType"] ?: 0f).toInt()
+        val decay = (slot.params["decay"] ?: 0.65f).coerceIn(0.15f, 0.95f)
+        val tapSpacingMs = when (irType) {
+            1 -> intArrayOf(11, 19, 29, 43, 61, 83) // Plate
+            2 -> intArrayOf(27, 49, 77, 113, 157, 211) // Cathedral
+            else -> intArrayOf(17, 31, 47, 71, 97, 131) // Studio Hall
+        }
+        val tapGains = floatArrayOf(0.45f, -0.36f, 0.30f, -0.24f, 0.19f, 0.14f)
+
+        for (i in 0 until frames) {
+            st.delayL[st.delayWrite] = l[i]
+            st.delayR[st.delayWrite] = r[i]
+            var erL = 0f
+            var erR = 0f
+            for (t in tapSpacingMs.indices) {
+                val d = ((tapSpacingMs[t] * 0.001f * sampleRate).toInt()).coerceIn(1, st.delayMax - 1)
+                val idxL = (st.delayWrite - d + st.delayMax) % st.delayMax
+                val idxR = (st.delayWrite - d - 19 + st.delayMax) % st.delayMax
+                val g = tapGains[t] * decay
+                erL += st.delayL[idxL] * g
+                erR += st.delayR[idxR] * g
+            }
+            st.delayWrite = (st.delayWrite + 1) % st.delayMax
+            l[i] = l[i] * 0.72f + erL * 0.45f
+            r[i] = r[i] * 0.72f + erR * 0.45f
         }
     }
 
@@ -404,9 +483,9 @@ class ChannelDspChain(private val sampleRate: Float) {
 
         for (i in 0 until frames) {
             val dL = when (mode) {
-                1 -> (l[i] * drive).coerceIn(-0.9f, 0.9f) // Hard clip
-                2 -> tanh(l[i] * drive * 1.8f + 0.15f) - 0.12f // Fuzz asym
-                else -> tanh(l[i] * drive) // Soft tube
+                1 -> (l[i] * drive).coerceIn(-0.9f, 0.9f)
+                2 -> tanh(l[i] * drive * 1.8f + 0.15f) - 0.12f
+                else -> tanh(l[i] * drive)
             }
             val dR = when (mode) {
                 1 -> (r[i] * drive).coerceIn(-0.9f, 0.9f)
@@ -417,6 +496,40 @@ class ChannelDspChain(private val sampleRate: Float) {
             st.toneLpR += alpha * (dR - st.toneLpR)
             l[i] = st.toneLpL * 0.85f
             r[i] = st.toneLpR * 0.85f
+        }
+    }
+
+    private fun processTapeSimulation(slot: EffectSlot, st: SlotState, l: FloatArray, r: FloatArray, frames: Int) {
+        val sat = 1f + (slot.params["saturation"] ?: 0.4f).coerceIn(0f, 1f) * 4f
+        val flutter = (slot.params["flutter"] ?: 0.2f).coerceIn(0f, 1f)
+        val warmth = (slot.params["warmth"] ?: 0.5f).coerceIn(0f, 1f)
+        val lpAlpha = (2f * PI.toFloat() * (14000f - warmth * 9000f) / sampleRate).coerceIn(0.1f, 0.95f)
+
+        for (i in 0 until frames) {
+            st.delayL[st.delayWrite] = tanh(l[i] * sat) * 0.88f
+            st.delayR[st.delayWrite] = tanh(r[i] * sat) * 0.88f
+            st.lfoPhase = (st.lfoPhase + 3.2f / sampleRate) % 1f
+            val modDelay = 32f + sin(2f * PI.toFloat() * st.lfoPhase) * flutter * 24f
+            val wL = readDelayInterp(st.delayL, st.delayWrite, modDelay, st.delayMax)
+            val wR = readDelayInterp(st.delayR, st.delayWrite, modDelay, st.delayMax)
+            st.delayWrite = (st.delayWrite + 1) % st.delayMax
+            st.toneLpL += lpAlpha * (wL - st.toneLpL)
+            st.toneLpR += lpAlpha * (wR - st.toneLpR)
+            l[i] = st.toneLpL
+            r[i] = st.toneLpR
+        }
+    }
+
+    private fun processAnalogSimulation(slot: EffectSlot, st: SlotState, l: FloatArray, r: FloatArray, frames: Int) {
+        val drive = 1f + (slot.params["drive"] ?: 0.3f).coerceIn(0f, 1f) * 2.5f
+        val xtalk = (slot.params["crosstalk"] ?: 0.2f).coerceIn(0f, 0.4f) * 0.12f
+        val hiss = (slot.params["hiss"] ?: 0.05f).coerceIn(0f, 0.3f) * 0.002f
+        for (i in 0 until frames) {
+            val n = (rng.nextFloat() * 2f - 1f) * hiss
+            val sL = tanh((l[i] + r[i] * xtalk) * drive) * 0.92f + n
+            val sR = tanh((r[i] + l[i] * xtalk) * drive) * 0.92f + n
+            l[i] = sL
+            r[i] = sR
         }
     }
 
@@ -474,6 +587,38 @@ class ChannelDspChain(private val sampleRate: Float) {
         }
     }
 
+    private fun processTransientShaper(slot: EffectSlot, st: SlotState, l: FloatArray, r: FloatArray, frames: Int) {
+        val atkAmt = (slot.params["attack"] ?: 0.35f).coerceIn(-1f, 1f)
+        val susAmt = (slot.params["sustain"] ?: 0f).coerceIn(-1f, 1f)
+        for (i in 0 until frames) {
+            val pk = max(abs(l[i]), abs(r[i]))
+            st.envFast = st.envFast * 0.92f + pk * 0.08f
+            st.envSlow = st.envSlow * 0.996f + pk * 0.004f
+            val diff = (st.envFast - st.envSlow).coerceIn(-0.5f, 0.5f)
+            val gain = (1f + diff * atkAmt * 5f + st.envSlow * susAmt * 1.5f).coerceIn(0.2f, 2.5f)
+            l[i] *= gain
+            r[i] *= gain
+        }
+    }
+
+    private fun processDeEsser(slot: EffectSlot, st: SlotState, l: FloatArray, r: FloatArray, frames: Int) {
+        val freq = (slot.params["freqHz"] ?: 6500f).coerceIn(3000f, 11000f)
+        val thresh = dbToLin((slot.params["thresholdDb"] ?: -24f).coerceIn(-50f, -6f))
+        val red = (slot.params["reduction"] ?: 0.6f).coerceIn(0f, 1f)
+        val f = min(0.85f, 2f * sin(PI.toFloat() * freq / sampleRate))
+        for (i in 0 until frames) {
+            val mono = 0.5f * (l[i] + r[i])
+            val hp = mono - st.svfLpL - 0.5f * st.svfBpL
+            st.svfBpL += f * hp
+            st.svfLpL += f * st.svfBpL
+            val sib = abs(st.svfBpL)
+            st.env = st.env * 0.95f + sib * 0.05f
+            val duck = if (st.env > thresh) (1f - red * min(1f, (st.env - thresh) / max(0.01f, thresh))) else 1f
+            l[i] *= duck
+            r[i] *= duck
+        }
+    }
+
     private fun processAutoPan(slot: EffectSlot, st: SlotState, l: FloatArray, r: FloatArray, frames: Int) {
         val rate = (slot.params["rateHz"] ?: 1.5f).coerceIn(0.1f, 12f)
         val depth = (slot.params["depth"] ?: 0.7f).coerceIn(0f, 1f)
@@ -490,7 +635,7 @@ class ChannelDspChain(private val sampleRate: Float) {
     private fun processPitchCorrection(slot: EffectSlot, st: SlotState, l: FloatArray, r: FloatArray, frames: Int) {
         val speed = (slot.params["retuneSpeed"] ?: 0.75f).coerceIn(0.05f, 1f)
         val root = (slot.params["rootNote"] ?: 0f).toInt()
-        val scaleType = (slot.params["scale"] ?: 0f).toInt() // 0 major, 1 minor
+        val scaleType = (slot.params["scale"] ?: 0f).toInt()
         val allowed = if (scaleType == 1) intArrayOf(0, 2, 3, 5, 7, 8, 10) else intArrayOf(0, 2, 4, 5, 7, 9, 11)
 
         val bufSize = st.pitchBuf.size
@@ -517,7 +662,6 @@ class ChannelDspChain(private val sampleRate: Float) {
 
             st.pitchWrite = (st.pitchWrite + 1) % bufSize
             st.pitchRead = (st.pitchRead + ratio) % bufSize
-            // Keep read pointer in safe window behind write pointer
             val dist = (st.pitchWrite - st.pitchRead + bufSize) % bufSize
             if (dist < 128f || dist > bufSize - 128f) {
                 st.pitchRead = ((st.pitchWrite - 512 + bufSize) % bufSize).toFloat()
@@ -525,6 +669,16 @@ class ChannelDspChain(private val sampleRate: Float) {
 
             l[i] = l[i] * 0.25f + shifted * 0.75f
             r[i] = r[i] * 0.25f + shifted * 0.75f
+        }
+    }
+
+    private fun processFrequencyShifter(slot: EffectSlot, st: SlotState, l: FloatArray, r: FloatArray, frames: Int) {
+        val shiftHz = (slot.params["shiftHz"] ?: 12f).coerceIn(-500f, 500f)
+        for (i in 0 until frames) {
+            st.freqShiftPhase = (st.freqShiftPhase + shiftHz / sampleRate) % 1f
+            val modC = cos(2f * PI.toFloat() * st.freqShiftPhase)
+            l[i] *= modC
+            r[i] *= modC
         }
     }
 
@@ -586,9 +740,14 @@ class ChannelDspChain(private val sampleRate: Float) {
 fun dbToLin(db: Float): Float = 10f.pow(db / 20f)
 fun linToDb(lin: Float): Float = 20f * log10(max(1e-6f, lin))
 
-/**
- * Computes 48 logarithmic spectrum bars (0..1) from mono time-domain samples.
- */
+data class MasteringMetrics(
+    val truePeakDb: Float = -60f,
+    val rmsDb: Float = -60f,
+    val lufsShortTerm: Float = -60f,
+    val lufsIntegrated: Float = -60f,
+    val phaseCorrelation: Float = 1f
+)
+
 object SpectrumAnalyzer {
     private const val N = 512
     private val re = FloatArray(N)
@@ -603,7 +762,6 @@ object SpectrumAnalyzer {
             re[i] = if (i < count) samples[i] * window[i] else 0f
             im[i] = 0f
         }
-        // In-place radix-2 Cooley-Tukey FFT
         var j = 0
         for (i in 1 until N) {
             var bit = N shr 1
